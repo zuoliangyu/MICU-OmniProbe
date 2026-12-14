@@ -110,7 +110,7 @@ jobs:
             os_name: windows
 
           # macOS Universal（同时支持 Apple Silicon / Intel）
-          - platform: macos-15
+          - platform: macos-15-intel
             target: universal-apple-darwin
             rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
             os_name: macos-universal
