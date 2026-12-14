@@ -76,7 +76,8 @@ export class TriggerDetector {
   private captureCount = 0;
   /** 上一个样本在触发通道上的值，用于边沿判定 */
   private previousValue: number | undefined;
-  /** 触发那一刻样本的时间戳 */
+  /** 当前捕获的起点与上一次已完成的快照分开保存 */
+  private capturingAt: number | null = null;
   private triggeredAt: number | null = null;
   /** 最近一次完成捕获时，本批中排在完成样本之后的样本数 */
   private trailingSamples = 0;
@@ -105,6 +106,7 @@ export class TriggerDetector {
     this.remainingPost = 0;
     this.captureCount = 0;
     this.previousValue = undefined;
+    this.capturingAt = null;
     this.triggeredAt = null;
     this.trailingSamples = 0;
   }
@@ -135,7 +137,7 @@ export class TriggerDetector {
       if (this.state === "armed") {
         if (value !== undefined && matchesTrigger(this.previousValue, value, config.condition, config.level)) {
           this.state = "capturing";
-          this.triggeredAt = sample.timestamp;
+          this.capturingAt = sample.timestamp;
           // 触发点本身算作已采到的第一个后置样本
           this.remainingPost = Math.max(0, config.postSamples - 1);
           finished = this.remainingPost === 0;
@@ -164,6 +166,8 @@ export class TriggerDetector {
   }
 
   private complete(config: TriggerConfig): boolean {
+    this.triggeredAt = this.capturingAt;
+    this.capturingAt = null;
     this.captureCount += 1;
     this.remainingPost = 0;
     if (config.mode === "normal") {

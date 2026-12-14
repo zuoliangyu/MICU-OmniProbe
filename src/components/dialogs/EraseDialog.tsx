@@ -12,6 +12,9 @@ import { Label } from "@/components/ui/label";
 import { Input } from "@/components/ui/input";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { AlertTriangle } from "lucide-react";
+import { parseFlashHex } from "@/lib/flashAddress";
+import { previewEraseSector } from "@/lib/tauri";
+import { formatHex } from "@/lib/utils";
 
 interface EraseDialogProps {
   open: boolean;
@@ -24,28 +27,50 @@ export function EraseDialog({ open, onOpenChange, onConfirm }: EraseDialogProps)
   const [address, setAddress] = useState("0x08000000");
   const [size, setSize] = useState("0x10000");
 
-  const handleConfirm = () => {
+  const [preview, setPreview] = useState<{ address: number; size: number } | null>(null);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const clearPreview = () => {
+    setPreview(null);
+    setError("");
+  };
+
+  const handleConfirm = async () => {
     if (eraseMode === "full") {
       onConfirm("full");
+    } else if (preview) {
+      onConfirm("custom", preview.address, preview.size);
     } else {
-      try {
-        const addr = parseInt(address, 16);
-        const sz = parseInt(size, 16);
-        if (isNaN(addr) || isNaN(sz) || sz <= 0) {
-          alert("请输入有效的地址和大小（十六进制格式）");
-          return;
-        }
-        onConfirm("custom", addr, sz);
-      } catch (error) {
-        alert("地址或大小格式错误");
+      const addr = parseFlashHex(address);
+      const sz = parseFlashHex(size);
+      if (addr === undefined || sz === undefined || sz === 0 || sz > 64 * 1024 * 1024) {
+        setError("请输入完整十六进制地址和大小，大小须大于零且不超过 64 MB");
         return;
       }
+      setBusy(true);
+      setError("");
+      try {
+        setPreview(await previewEraseSector(addr, sz));
+      } catch (error) {
+        setError(String(error));
+      } finally {
+        setBusy(false);
+      }
+      return;
     }
+    clearPreview();
     onOpenChange(false);
   };
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        if (busy) return;
+        clearPreview();
+        onOpenChange(next);
+      }}
+    >
       <DialogContent className="sm:max-w-[425px]">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
@@ -56,7 +81,14 @@ export function EraseDialog({ open, onOpenChange, onConfirm }: EraseDialogProps)
         </DialogHeader>
 
         <div className="space-y-4 py-4">
-          <RadioGroup value={eraseMode} onValueChange={(v) => setEraseMode(v as "full" | "custom")}>
+          <RadioGroup
+            disabled={busy}
+            value={eraseMode}
+            onValueChange={(v) => {
+              clearPreview();
+              setEraseMode(v as "full" | "custom");
+            }}
+          >
             <div className="flex items-center space-x-2">
               <RadioGroupItem value="full" id="full" />
               <Label htmlFor="full" className="font-normal cursor-pointer">
@@ -83,7 +115,11 @@ export function EraseDialog({ open, onOpenChange, onConfirm }: EraseDialogProps)
                 <Input
                   id="address"
                   value={address}
-                  onChange={(e) => setAddress(e.target.value)}
+                  disabled={busy}
+                  onChange={(e) => {
+                    clearPreview();
+                    setAddress(e.target.value);
+                  }}
                   placeholder="0x08000000"
                   className="font-mono text-xs"
                 />
@@ -95,7 +131,11 @@ export function EraseDialog({ open, onOpenChange, onConfirm }: EraseDialogProps)
                 <Input
                   id="size"
                   value={size}
-                  onChange={(e) => setSize(e.target.value)}
+                  disabled={busy}
+                  onChange={(e) => {
+                    clearPreview();
+                    setSize(e.target.value);
+                  }}
                   placeholder="0x10000"
                   className="font-mono text-xs"
                 />
@@ -103,14 +143,32 @@ export function EraseDialog({ open, onOpenChange, onConfirm }: EraseDialogProps)
               <div className="text-xs text-muted-foreground">示例：0x08000000 起始，0x10000 大小（64KB）</div>
             </div>
           )}
+          {error && (
+            <p role="alert" className="text-xs text-destructive">
+              {error}
+            </p>
+          )}
+          {preview && (
+            <p role="alert" className="text-xs text-destructive">
+              实际擦除范围为 {formatHex(preview.address)} 至 {formatHex(preview.address + preview.size - 1)}（含首尾，共{" "}
+              {preview.size} 字节）。范围内的完整扇区都将被擦除。
+            </p>
+          )}
         </div>
 
         <DialogFooter>
-          <Button variant="outline" onClick={() => onOpenChange(false)}>
+          <Button
+            variant="outline"
+            disabled={busy}
+            onClick={() => {
+              clearPreview();
+              onOpenChange(false);
+            }}
+          >
             取消
           </Button>
-          <Button variant="destructive" onClick={handleConfirm}>
-            确认擦除
+          <Button variant="destructive" disabled={busy} onClick={handleConfirm}>
+            {busy ? "正在检查…" : eraseMode === "custom" && !preview ? "检查擦除范围" : "确认擦除"}
           </Button>
         </DialogFooter>
       </DialogContent>

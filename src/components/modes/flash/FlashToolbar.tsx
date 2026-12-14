@@ -43,6 +43,7 @@ import { listen } from "@tauri-apps/api/event";
 import { RESET_MODE_LABELS, type FlashProgressEvent, type EraseMode } from "@/lib/types";
 import { formatHex } from "@/lib/utils";
 import { EraseDialog } from "@/components/dialogs/EraseDialog";
+import { parseFlashHex } from "@/lib/flashAddress";
 import { ReadFlashDialog } from "@/components/dialogs/ReadFlashDialog";
 import { UnlockChipDialog } from "@/components/dialogs/UnlockChipDialog";
 import { useShallow } from "zustand/react/shallow";
@@ -99,6 +100,9 @@ export function FlashToolbar() {
 
   const flashRegions = targetInfo?.memory_regions.filter((region) => region.kind === "Flash") ?? [];
   const deviceBusy = !connected || flashing;
+  const customBin = useCustomAddress && !!firmwarePath?.toLowerCase().endsWith(".bin");
+  const binAddress = customBin ? parseFlashHex(customFlashAddress) : undefined;
+  const invalidBin = customBin && binAddress === undefined;
 
   /** 开始一次设备操作：进入忙碌状态并重置进度，避免进度条残留上一次操作（如「烧录完成 100%」） */
   const beginOperation = (phase: string, message: string) => {
@@ -153,8 +157,8 @@ export function FlashToolbar() {
         skip_erase: false,
         reset_after: resetAfterFlash,
         erase_mode: eraseMode,
-        use_custom_address: useCustomAddress,
-        custom_flash_address: useCustomAddress ? customFlashAddress : undefined,
+        use_custom_address: customBin,
+        custom_flash_address: binAddress,
         reset_mode: settings.resetMode,
       });
 
@@ -183,10 +187,7 @@ export function FlashToolbar() {
         await eraseChip();
         addLog("success", "全片擦除完成");
       } else if (mode === "custom" && address !== undefined && size !== undefined) {
-        addLog(
-          "info",
-          `开始擦除 0x${address.toString(16).toUpperCase()} - 0x${(address + size).toString(16).toUpperCase()} (${size} 字节)`
-        );
+        addLog("info", `开始擦除 ${formatHex(address)} 至 ${formatHex(address + size - 1)}（含首尾，共 ${size} 字节）`);
         await eraseSector(address, size);
         addLog("success", "自定义范围擦除完成");
       }
@@ -212,7 +213,7 @@ export function FlashToolbar() {
       beginOperation("verify", "开始校验");
       addLog("info", "开始校验");
       // 与烧录使用同一地址，否则自定义地址烧录的 BIN 必定校验不匹配（HEX / ELF 自带地址，后端忽略）
-      const result = await verifyFirmware(firmwarePath, useCustomAddress ? customFlashAddress : undefined);
+      const result = await verifyFirmware(firmwarePath, binAddress);
       if (result) {
         addLog("success", "校验通过");
       } else {
@@ -364,7 +365,7 @@ export function FlashToolbar() {
           className="h-8 gap-1.5 px-2.5 text-xs"
           icon={<CheckCircle className="h-4 w-4" />}
           tooltip="校验 Flash 与固件是否一致（支持 HEX / BIN / ELF / AXF / OUT）"
-          disabled={deviceBusy || !firmwarePath}
+          disabled={deviceBusy || !firmwarePath || invalidBin}
           onClick={handleVerify}
         >
           校验
@@ -386,7 +387,7 @@ export function FlashToolbar() {
           className="h-8 gap-1.5 px-3 text-xs"
           icon={<Zap className="h-4 w-4" />}
           tooltip="一键烧录"
-          disabled={deviceBusy || !firmwarePath}
+          disabled={deviceBusy || !firmwarePath || invalidBin}
           onClick={handleFlash}
         >
           烧录

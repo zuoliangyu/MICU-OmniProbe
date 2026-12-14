@@ -26,6 +26,7 @@ pub fn run() {
 
     let context = tauri::generate_context!();
     legacy_migration::migrate_legacy_data(&context.config().identifier);
+    std::sync::LazyLock::force(&pack::paths::ACTIVE_PACKS_DIR);
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -76,6 +77,7 @@ pub fn run() {
             // Flash命令
             flash::flash_firmware,
             flash::erase_chip,
+            flash::preview_erase_sector,
             flash::erase_sector,
             flash::verify_firmware,
             flash::read_flash,

@@ -3,7 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { useRttStore } from "@/stores/rttStore";
 import type { RttDataBatch, RttStatusEvent, RttLine } from "@/lib/types";
 import { TelemetryIngestionBuffer, TelemetryParseDispatcher } from "@/lib/chartIngestion";
-import { TEXT_FRAME_IDLE_MS, TextFrameStream } from "@/lib/dataFraming";
+import { textFrameIdleMs, TextFrameStream } from "@/lib/dataFraming";
 import { getChartParser } from "@/lib/parseChartData";
 import { captureSessionChunk } from "@/lib/sessionCapture";
 import { formatBytes } from "@/lib/formatters";
@@ -156,7 +156,7 @@ export function useRttEvents() {
       clearIdleFlush(channel);
       // 超时分帧模式下，空闲时长由用户配置决定；其余模式用固定兜底值刷出无换行残帧
       const framing = useRttStore.getState().rxFraming;
-      const delay = framing.mode === "timeout" ? Math.max(5, framing.idleMs) : TEXT_FRAME_IDLE_MS;
+      const delay = textFrameIdleMs(framing);
       idleFlushTimers.set(
         channel,
         window.setTimeout(() => flushPendingChannel(channel), delay)

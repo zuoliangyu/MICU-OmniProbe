@@ -10,6 +10,7 @@ import { useProbeStore } from "@/stores/probeStore";
 import { useChipStore } from "@/stores/chipStore";
 import { useFlashStore } from "@/stores/flashStore";
 import { formatBytes, formatHex } from "@/lib/utils";
+import { parseFlashHex } from "@/lib/flashAddress";
 import { useShallow } from "zustand/react/shallow";
 import { useFirmwareFile } from "./useFirmwareFile";
 
@@ -275,7 +276,7 @@ export function FlashContent() {
                           <button
                             onClick={() => {
                               const flashRegion = chipInfo.memory_regions.find((r) => r.kind === "Flash");
-                              if (flashRegion) setCustomFlashAddress(flashRegion.address);
+                              if (flashRegion) setCustomFlashAddress(formatHex(flashRegion.address));
                             }}
                             className="text-xs text-blue-500 hover:text-blue-400"
                           >
@@ -285,17 +286,18 @@ export function FlashContent() {
                       </div>
                       <input
                         type="text"
-                        value={`0x${customFlashAddress.toString(16).toUpperCase().padStart(8, "0")}`}
-                        onChange={(e) => {
-                          const value = e.target.value.replace(/^0x/i, "");
-                          const parsed = parseInt(value, 16);
-                          if (!isNaN(parsed)) {
-                            setCustomFlashAddress(parsed);
-                          }
-                        }}
+                        value={customFlashAddress}
+                        aria-label="IROM1 起始地址"
+                        aria-invalid={parseFlashHex(customFlashAddress) === undefined}
+                        onChange={(e) => setCustomFlashAddress(e.target.value)}
                         className="w-full px-2 py-1 text-xs font-mono bg-background border border-border rounded"
                         placeholder="0x08000000"
                       />
+                      {parseFlashHex(customFlashAddress) === undefined && (
+                        <p role="alert" className="text-xs text-destructive">
+                          请输入完整十六进制地址，不能包含分隔符
+                        </p>
+                      )}
                     </div>
 
                     <div className="text-xs text-muted-foreground bg-muted/50 p-2 rounded">

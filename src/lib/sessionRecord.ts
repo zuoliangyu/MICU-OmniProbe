@@ -29,7 +29,7 @@ export interface SessionHeader {
   createdAt: string;
   /** 录制时的图表解析配置，回放时据此还原 */
   chartConfig: ChartConfig;
-  /** 录制时的接收分帧设置；RTT/BLE 目前不可配，故为可选 */
+  /** 早期录制文件可能缺少分帧设置 */
   framing?: RxFramingSettings;
   /** 用户备注，便于事后辨认 */
   note?: string;
@@ -103,7 +103,7 @@ export class SessionRecorder {
   }
 
   record(data: number[], timestamp = Date.now(), channel?: number): void {
-    if (data.length === 0) return;
+    if (this.truncated || data.length === 0) return;
     if (this.bytes + data.length > this.maxBytes) {
       this.truncated = true;
       return;

@@ -254,19 +254,23 @@ pub async fn start_rtt(
     log::info!("开始附加 RTT: {}，核心 {}，连接 {}", spec.described, core_index, source);
     let session_arc = Arc::clone(&session_slot);
     let attach_spec = spec.clone();
+    let rescan_epoch = state.rtt_state.rescan_epoch();
     let attached = tokio::task::spawn_blocking(move || attach_rtt(&session_arc, core_index, &attach_spec, source))
         .await
         .map_err(|e| AppError::RttError(format!("RTT 附加任务异常: {}", e)))
         .and_then(|r| r);
-    let config = match attached {
-        Ok(config) => config,
+    let (config, initial_rtt) = match attached {
+        Ok(attached) => attached,
         Err(e) => {
             state.rtt_state.run.finish(generation);
             return Err(e);
         }
     };
     // 启动期间用户点了停止或断开，不再起轮询线程
-    if !state.rtt_state.run.is_current(generation) {
+    if !state
+        .rtt_state
+        .configure_down(generation, config.down_channels.iter().map(|c| c.index).collect())
+    {
         return Err(AppError::RttError("RTT 启动已取消".to_string()));
     }
 
@@ -276,12 +280,6 @@ pub async fn start_rtt(
         halt_on_read,
         recover_timeout
     );
-    state
-        .rtt_state
-        .down
-        .lock()
-        .reset(config.down_channels.iter().map(|c| c.index).collect());
-
     // 每次轮询都是同步 USB 往返，用独立线程轮询，避免占住 tokio worker
     let poller = Poller {
         rtt_state: Arc::clone(&state.rtt_state),
@@ -298,8 +296,9 @@ pub async fn start_rtt(
     };
     std::thread::Builder::new()
         .name("rtt-poll".into())
-        .spawn(move || poller.run())
+        .spawn(move || poller.run(initial_rtt, rescan_epoch))
         .map_err(|e| {
+            state.rtt_state.clear_down(generation);
             state.rtt_state.run.finish(generation);
             AppError::RttError(format!("无法启动 RTT 轮询线程: {}", e))
         })?;
@@ -359,8 +358,13 @@ fn describe_attach_error(e: &RttLibError, spec: &ScanSpec) -> String {
     }
 }
 
-/// 附加 RTT，返回通道配置
-fn attach_rtt(session: &SharedSession, core_index: usize, spec: &ScanSpec, source: &str) -> AppResult<RttConfig> {
+/// 轮询线程直接接管已附加的控制块，避免首轮重复附加时清空刚入队的命令。
+fn attach_rtt(
+    session: &SharedSession,
+    core_index: usize,
+    spec: &ScanSpec,
+    source: &str,
+) -> AppResult<(RttConfig, Rtt)> {
     let mut guard = session.lock();
     let session = guard
         .as_mut()
@@ -385,7 +389,7 @@ fn attach_rtt(session: &SharedSession, core_index: usize, spec: &ScanSpec, sourc
         attach_start.elapsed(),
         rtt.ptr()
     );
-    Ok(channel_info(&mut rtt, spec.described.clone(), source))
+    Ok((channel_info(&mut rtt, spec.described.clone(), source), rtt))
 }
 
 enum PollError {
@@ -433,7 +437,11 @@ impl Poller {
         );
     }
 
-    fn run(mut self) {
+    fn run(mut self, initial_rtt: Rtt, mut rescan_epoch: u64) {
+        if !self.rtt_state.run.is_current(self.generation) {
+            self.rtt_state.clear_down(self.generation);
+            return;
+        }
         log::info!(
             "RTT 轮询启动: 间隔={:?}, 暂停读取={}, 控制块地址=0x{:08X}",
             self.interval,
@@ -445,8 +453,7 @@ impl Poller {
         let mut next_tick = Instant::now();
         let mut buffer = vec![0u8; 16 * 1024];
         // 控制块位置在一次运行内通常不变：缓存 Rtt 对象，只在读失败或烧录后重新附加
-        let mut rtt: Option<Rtt> = None;
-        let mut rescan_epoch = self.rtt_state.rescan_epoch();
+        let mut rtt = Some(initial_rtt);
         // 第一次失败的时间；按时长而不是次数判断失联，目标复位、长时间启动都能等到
         let mut failing_since: Option<Instant> = None;
         let mut last_warn = Instant::now();
@@ -488,6 +495,9 @@ impl Poller {
                 && Instant::now() >= next_switch_check;
             let poll_started = Instant::now();
             let polled = self.poll_once(&mut rtt, &mut buffer, check_switch);
+            if !self.rtt_state.run.is_current(self.generation) {
+                break None;
+            }
             if check_switch {
                 // 整片扫描的耗时随 RAM 大小和探针速度变化，按耗时拉开间隔，避免把探针占满
                 next_switch_check = Instant::now() + SWITCH_CHECK_IDLE.max(poll_started.elapsed() * 10);
@@ -535,7 +545,7 @@ impl Poller {
             }
         };
 
-        self.rtt_state.down.lock().reset(Vec::new());
+        self.rtt_state.clear_down(self.generation);
         // 结束事件只发一次，错误原因不会被随后的空状态覆盖；
         // 已被新一轮启动取代时不发，避免把新一轮误报为已停止。
         if self.rtt_state.run.finish(self.generation) || !self.rtt_state.is_running() {
@@ -556,6 +566,9 @@ impl Poller {
             log::debug!("无法获取 RTT session 锁（可能被其他操作占用）");
             return Err(PollError::Busy);
         };
+        if !self.rtt_state.run.is_current(self.generation) {
+            return Err(PollError::Busy);
+        }
         let Some(session) = session_guard.as_mut() else {
             return Err(PollError::Fatal("设备连接已断开".to_string()));
         };
@@ -573,10 +586,12 @@ impl Poller {
             };
             self.control_block = attached.ptr();
             outcome.reattached = Some(channel_info(&mut attached, located_by, self.session_source));
-            self.rtt_state
-                .down
-                .lock()
-                .reset(attached.down_channels().iter().map(|c| c.number()).collect());
+            if !self.rtt_state.configure_down(
+                self.generation,
+                attached.down_channels().iter().map(|c| c.number()).collect(),
+            ) {
+                return Err(PollError::Busy);
+            }
             *rtt = Some(attached);
         }
         let attached = rtt.as_mut().expect("上面已确保附加");
@@ -596,7 +611,7 @@ impl Poller {
             false
         };
 
-        let result = transfer(&mut core, attached, buffer, &self.rtt_state);
+        let result = transfer(&mut core, attached, buffer, &self.rtt_state, self.generation);
 
         if was_running {
             if let Err(e) = core.run() {
@@ -623,10 +638,10 @@ impl Poller {
                             self.control_block = next.ptr();
                             let located_by = format!("控制块切换 (0x{:08X})", next.ptr());
                             outcome.reattached = Some(channel_info(&mut next, located_by, self.session_source));
-                            self.rtt_state
-                                .down
-                                .lock()
-                                .reset(next.down_channels().iter().map(|c| c.number()).collect());
+                            self.rtt_state.configure_down(
+                                self.generation,
+                                next.down_channels().iter().map(|c| c.number()).collect(),
+                            );
                             *rtt = Some(next);
                         }
                     }
@@ -799,6 +814,7 @@ fn transfer(
     rtt: &mut Rtt,
     buffer: &mut [u8],
     rtt_state: &RttState,
+    generation: u64,
 ) -> Result<Vec<RttDataChunk>, (Vec<RttDataChunk>, String)> {
     let mut chunks = Vec::new();
     for ch in rtt.up_channels().iter_mut() {
@@ -823,6 +839,9 @@ fn transfer(
 
     // 下行：一次只处理队首；目标缓冲区放不下时留下剩余部分，下一轮继续
     let mut down = rtt_state.down.lock();
+    if down.generation != generation || !rtt_state.run.is_current(generation) {
+        return Ok(chunks);
+    }
     while let Some((channel, data)) = down.pending.front_mut() {
         let Some(ch) = rtt.down_channels().iter_mut().find(|c| c.number() == *channel) else {
             log::warn!("下行通道 {} 不存在，丢弃 {} 字节", channel, data.len());
@@ -889,6 +908,9 @@ pub(crate) fn queue_down(rtt: &RttState, channel: usize, bytes: Vec<u8>) -> AppR
         return Ok(0);
     }
     let mut down = rtt.down.lock();
+    if !rtt.run.is_current(down.generation) {
+        return Err(AppError::RttError("RTT 正在启动或已停止，暂不能发送".into()));
+    }
     if !down.channels.contains(&channel) {
         return Err(AppError::RttError(if down.channels.is_empty() {
             "目标固件没有可用的下行通道（SEGGER_RTT_MAX_NUM_DOWN_BUFFERS 为 0，或 RTT 正在重新附加）".into()
@@ -933,6 +955,25 @@ mod tests {
             core_index: None,
             recover_timeout_ms: None,
         }
+    }
+
+    #[test]
+    fn down_queue_is_isolated_across_rapid_restarts() {
+        let state = RttState::default();
+        let first = state.run.start();
+        assert!(state.configure_down(first, vec![0]));
+        assert_eq!(queue_down(&state, 0, vec![1]).unwrap(), 1);
+        state.run.stop();
+        let second = state.run.start();
+        assert!(queue_down(&state, 0, vec![2]).is_err());
+        assert!(state.configure_down(second, vec![1]));
+        assert_eq!(queue_down(&state, 1, vec![3]).unwrap(), 1);
+        assert!(!state.configure_down(first, vec![0]));
+        state.clear_down(first);
+        let down = state.down.lock();
+        assert_eq!(down.channels, vec![1]);
+        assert_eq!(down.pending.len(), 1);
+        assert_eq!(down.pending[0], (1, vec![3]));
     }
 
     #[test]

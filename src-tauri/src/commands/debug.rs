@@ -6,7 +6,7 @@
 use crate::commands::flash::reset_session;
 use crate::commands::probe::{open_session, ConnectOptions, OpenedSession};
 use crate::commands::{blocking, with_session};
-use crate::debug_symbols::{DebugSymbols, ElfSymbol};
+use crate::debug_symbols::{DebugSymbols, ElfSymbol, SourceLocation};
 use crate::error::{AppError, AppResult};
 use crate::state::{AppState, ConnectionInfo, DebugBreakpointEntry, ResetMode};
 use parking_lot::Mutex;
@@ -324,6 +324,10 @@ pub async fn debug_step_in(state: State<'_, AppState>) -> AppResult<DebugCoreSta
     .await
 }
 
+fn has_source_line(location: &SourceLocation) -> bool {
+    location.file.as_ref().is_some_and(|file| !file.is_empty()) && location.line.is_some_and(|line| line > 0)
+}
+
 /// 行级 step over：从当前 source line 出发，单步执行直到 file:line 改变。
 /// 单步进入了被调函数时，在返回地址下临时断点跑回来，真正跨过调用。
 /// 没加载 ELF / DWARF 行表里没匹配时退化为 step_in。
@@ -339,14 +343,14 @@ pub async fn debug_step_over(state: State<'_, AppState>) -> AppResult<DebugCoreS
         let starting_pc = read_pc(core)?;
 
         let sym_guard = symbols.lock();
-        let Some(syms) = sym_guard.as_ref() else {
-            // 没有符号信息：退化为 step_in
+        let origin = sym_guard.as_ref().map(|syms| (syms, syms.resolve(starting_pc)));
+        let Some((syms, start)) = origin.filter(|(_, loc)| has_source_line(loc)) else {
+            // ELF 的部分代码可能只有函数名，没有可用于比较的源码行。
             let info = core
                 .step()
                 .map_err(|e| AppError::DebugError(format!("step 失败: {}", e)))?;
             return Ok(halted_at(info.pc));
         };
-        let start = syms.resolve(starting_pc);
 
         let mut last_pc = starting_pc;
         let mut breakpoint_hit = false;
@@ -731,8 +735,25 @@ pub async fn debug_get_call_stack(state: State<'_, AppState>) -> AppResult<Vec<D
 
 #[cfg(test)]
 mod tests {
-    use super::is_source_file;
+    use super::{has_source_line, is_source_file, SourceLocation};
     use std::path::Path;
+
+    #[test]
+    fn step_over_requires_a_complete_source_location() {
+        let mut loc = SourceLocation {
+            function: Some("main".into()),
+            ..Default::default()
+        };
+        assert!(!has_source_line(&loc));
+        loc.line = Some(1);
+        assert!(!has_source_line(&loc));
+        loc.file = Some("main.c".into());
+        assert!(has_source_line(&loc));
+        loc.line = Some(0);
+        assert!(!has_source_line(&loc));
+        loc.line = None;
+        assert!(!has_source_line(&loc));
+    }
 
     #[test]
     fn only_source_extensions_are_readable() {

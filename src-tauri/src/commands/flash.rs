@@ -119,6 +119,35 @@ fn default_flash_start(session: &Session) -> u64 {
         .unwrap_or(0x08000000) // 默认STM32 Flash地址
 }
 
+fn checked_flash_end(address: u64, size: u64) -> AppResult<u64> {
+    address
+        .checked_add(size)
+        .filter(|&end| size > 0 && end <= (1 << 53))
+        .ok_or_else(|| AppError::InvalidInput("Flash 长度必须大于零且地址范围不能溢出".into()))
+}
+
+fn checked_bin_base(session: &Session, path: &Path, address: Option<u64>) -> AppResult<u64> {
+    if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("bin")) {
+        return Ok(0);
+    }
+    let base = address.unwrap_or_else(|| default_flash_start(session));
+    let end = checked_flash_end(base, path.metadata()?.len())?;
+    let mut cursor = base;
+    while cursor < end {
+        cursor = session
+            .target()
+            .memory_map
+            .iter()
+            .filter_map(|region| match region {
+                probe_rs::config::MemoryRegion::Nvm(r) if r.range.contains(&cursor) => Some(r.range.end),
+                _ => None,
+            })
+            .max()
+            .ok_or_else(|| AppError::InvalidInput("BIN 固件超出目标 Flash 范围".into()))?;
+    }
+    Ok(base)
+}
+
 /// 按扩展名选择固件解析器（烧录与校验共用）。
 /// 支持的格式: ELF, HEX, BIN, AXF (ARM ELF), OUT；BIN 不带地址信息，从 `bin_base` 开始放置。
 fn image_loader(path: &Path, bin_base: u64) -> Box<dyn ImageLoader> {
@@ -193,11 +222,16 @@ fn flash_firmware_blocking(session: &mut Session, options: FlashOptions, window:
     }
 
     // BIN 基地址：启用自定义地址时用用户填写的值，否则自动取目标内存映射中的主 Flash 起始地址
-    let bin_base = if options.use_custom_address.unwrap_or(false) {
-        options.custom_flash_address.unwrap_or(0x08000000)
+    let address = if options.use_custom_address.unwrap_or(false) {
+        Some(
+            options
+                .custom_flash_address
+                .ok_or_else(|| AppError::InvalidInput("缺少自定义 ROM 地址".into()))?,
+        )
     } else {
-        default_flash_start(session)
+        None
     };
+    let bin_base = checked_bin_base(session, path, address)?;
     let format = image_loader(path, bin_base);
 
     // 根据擦除模式配置下载选项
@@ -384,33 +418,95 @@ fn erase_chip_blocking(session: &mut Session, erase_mode: EraseMode, window: Win
     Ok(())
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize, PartialEq)]
 pub struct EraseSectorOptions {
     pub address: u64,
     pub size: u64,
 }
 
+fn sector_bounds(address: u64, base: u64, size: u64) -> Option<(u64, u64)> {
+    let start = address - address.checked_sub(base)?.checked_rem(size)?;
+    Some((start, start.checked_add(size)?))
+}
+
+fn erase_bounds(session: &Session, options: &EraseSectorOptions) -> AppResult<EraseSectorOptions> {
+    const MAX_ERASE_SIZE: u64 = 64 * 1024 * 1024;
+    let end = checked_flash_end(options.address, options.size)?;
+    let target = session.target();
+    let mut cursor = options.address;
+    let mut start = cursor;
+    while cursor < end {
+        let region = target
+            .memory_map
+            .iter()
+            .find_map(|r| match r {
+                probe_rs::config::MemoryRegion::Nvm(nvm) if nvm.range.contains(&cursor) => Some(nvm),
+                _ => None,
+            })
+            .ok_or_else(|| AppError::InvalidInput("擦除范围超出目标 Flash".into()))?;
+        let unavailable = || AppError::InvalidInput("无法确定目标 Flash 扇区范围，请检查芯片与算法".into());
+        let core = region.cores.first().ok_or_else(unavailable)?;
+        let algos: Vec<_> = target
+            .flash_algorithms
+            .iter()
+            .filter(|a| {
+                let range = &a.flash_properties.address_range;
+                range.start <= region.range.start
+                    && range.end >= region.range.end
+                    && (a.cores.is_empty() || a.cores.contains(core))
+            })
+            .collect();
+        let algo = match algos.as_slice() {
+            [single] => *single,
+            _ => algos.iter().copied().find(|a| a.default).ok_or_else(unavailable)?,
+        };
+        let props = &algo.flash_properties;
+        let bounds = |addr| {
+            let base = props.address_range.start;
+            let sector = props.sectors.iter().rfind(|s| s.address <= addr - base)?;
+            sector_bounds(addr, base.checked_add(sector.address)?, sector.size)
+        };
+        let (first, _) = bounds(cursor).ok_or_else(unavailable)?;
+        let (_, last) = bounds(end.min(region.range.end) - 1).ok_or_else(unavailable)?;
+        if first < region.range.start || last > region.range.end {
+            return Err(unavailable());
+        }
+        start = start.min(first);
+        cursor = last;
+    }
+    if cursor - start > MAX_ERASE_SIZE || cursor > (1 << 53) {
+        return Err(AppError::InvalidInput("实际擦除范围超出地址限制或大于 64 MB".into()));
+    }
+    Ok(EraseSectorOptions {
+        address: start,
+        size: cursor - start,
+    })
+}
+
+#[tauri::command]
+pub async fn preview_erase_sector(
+    options: EraseSectorOptions,
+    state: State<'_, AppState>,
+) -> AppResult<EraseSectorOptions> {
+    with_session(&state.session, move |session| erase_bounds(session, &options)).await
+}
+
 #[tauri::command]
 pub async fn erase_sector(options: EraseSectorOptions, state: State<'_, AppState>) -> AppResult<()> {
-    // 64MB 上限校验，防止 OOM
-    const MAX_ERASE_SIZE: u64 = 64 * 1024 * 1024;
-    if options.size > MAX_ERASE_SIZE {
-        return Err(AppError::InvalidInput(format!(
-            "擦除大小 {} 字节超过最大限制 64MB",
-            options.size
-        )));
-    }
-
     let _rtt = state.rtt_state.suspend(true);
     with_session(&state.session, move |session| {
-        // 用 FlashLoader 写入 0xFF：覆盖到的扇区整体擦除，不要求地址按扇区对齐
-        let mut loader = session.target().flash_loader();
-        loader
-            .add_data(options.address, &vec![0xFF; options.size as usize])
-            .map_err(|e| AppError::FlashError(e.to_string()))?;
-        loader
-            .commit(session, DownloadOptions::default())
-            .map_err(|e| AppError::FlashError(e.to_string()))
+        if erase_bounds(session, &options)? != options {
+            return Err(AppError::InvalidInput("目标扇区范围已变化，请重新确认".into()));
+        }
+        let mut progress = FlashProgress::new(|_| {});
+        erase(
+            session,
+            &mut progress,
+            options.address,
+            options.address + options.size,
+            false,
+        )
+        .map_err(|e| AppError::FlashError(e.to_string()))
     })
     .await
 }
@@ -446,7 +542,7 @@ fn verify_firmware_blocking(
     emit_progress(&window, "verify", 0.0, "开始校验");
 
     // 用与烧录相同的解析器把固件拆成「地址 + 数据」段，再逐段与芯片内容比对
-    let bin_base = address.unwrap_or_else(|| default_flash_start(session));
+    let bin_base = checked_bin_base(session, path, address)?;
     let loader = build_loader(session, path, image_loader(path, bin_base), None)
         .map_err(|e| AppError::FlashError(format!("解析固件失败: {:#}", e)))?;
 
@@ -673,7 +769,16 @@ pub async fn get_firmware_info(file_path: String) -> AppResult<FirmwareFileInfo>
 
 #[cfg(test)]
 mod tests {
-    use super::ProgressState;
+    use super::{checked_flash_end, sector_bounds, ProgressState};
+
+    #[test]
+    fn flash_ranges_and_sector_alignment() {
+        assert!(checked_flash_end(1, 0).is_err());
+        assert!(checked_flash_end(u64::MAX, 1).is_err());
+        assert_eq!(checked_flash_end(0, 0x10000).unwrap(), 0x10000);
+        assert_eq!(sector_bounds(0x18ff, 0x1000, 0x800), Some((0x1800, 0x2000)));
+        assert_eq!(sector_bounds(0x1000, 0x1000, 0), None);
+    }
 
     #[test]
     fn progress_maps_erase_and_program_phases() {

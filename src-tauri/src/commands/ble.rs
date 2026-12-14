@@ -337,6 +337,29 @@ pub async fn ble_detect_nus(state: State<'_, AppState>) -> Result<Option<NusAuto
 // 订阅 / 取消订阅
 // ============================================================================
 
+/// 界面和 AI 桥接仅传递特征 UUID，同名特征可能隶属不同服务，不能默认使用首项。
+fn unique_characteristic<T>(mut matches: impl Iterator<Item = T>, uuid: Uuid) -> Result<T, String> {
+    let first = matches.next().ok_or_else(|| format!("找不到特征值: {uuid}"))?;
+    if matches.next().is_some() {
+        return Err(format!(
+            "设备存在多个 UUID 为 {uuid} 的特征值，无法唯一确定目标，请选择其他特征值"
+        ));
+    }
+    Ok(first)
+}
+
+fn resolve_characteristic(
+    peripheral: &btleplug::platform::Peripheral,
+    uuid: Uuid,
+) -> Result<btleplug::api::Characteristic, String> {
+    let matches = peripheral
+        .services()
+        .into_iter()
+        .flat_map(|s| s.characteristics)
+        .filter(|c| c.uuid == uuid);
+    unique_characteristic(matches, uuid)
+}
+
 async fn stop_notify(ble: &crate::ble::SharedBleState) {
     ble.set_notify_running(false);
     if let Some(handle) = ble.notify_task.lock().take() {
@@ -348,7 +371,7 @@ async fn stop_notify(ble: &crate::ble::SharedBleState) {
     if let Some(uuid) = subscribed {
         let guard = ble.connected.lock().await;
         if let Some(p) = guard.as_ref() {
-            if let Some(c) = p.characteristics().into_iter().find(|c| c.uuid == uuid) {
+            if let Ok(c) = resolve_characteristic(p, uuid) {
                 let _ = p.unsubscribe(&c).await;
             }
         }
@@ -360,18 +383,12 @@ pub async fn ble_subscribe(char_uuid: String, app: AppHandle, state: State<'_, A
     let ble = state.ble_state.clone();
     let target_uuid = Uuid::parse_str(&char_uuid).map_err(|e| format!("无效 UUID: {}", e))?;
 
-    stop_notify(&ble).await;
-
     let peripheral = {
         let guard = ble.connected.lock().await;
         guard.clone().ok_or_else(|| "未连接 BLE 设备".to_string())?
     };
 
-    let characteristic = peripheral
-        .characteristics()
-        .into_iter()
-        .find(|c| c.uuid == target_uuid)
-        .ok_or_else(|| format!("找不到特征值: {}", char_uuid))?;
+    let characteristic = resolve_characteristic(&peripheral, target_uuid)?;
 
     if !characteristic.properties.contains(CharPropFlags::NOTIFY)
         && !characteristic.properties.contains(CharPropFlags::INDICATE)
@@ -379,6 +396,7 @@ pub async fn ble_subscribe(char_uuid: String, app: AppHandle, state: State<'_, A
         return Err("特征值不支持 notify/indicate".into());
     }
 
+    stop_notify(&ble).await;
     let mut notifications = peripheral
         .notifications()
         .await
@@ -535,11 +553,7 @@ pub(crate) async fn write_characteristic(
         guard.clone().ok_or_else(|| "未连接 BLE 设备".to_string())?
     };
 
-    let characteristic = peripheral
-        .characteristics()
-        .into_iter()
-        .find(|c| c.uuid == target_uuid)
-        .ok_or_else(|| format!("找不到特征值: {}", char_uuid))?;
+    let characteristic = resolve_characteristic(&peripheral, target_uuid)?;
 
     let write_type = pick_write_type(characteristic.properties, with_response)?;
     let len = data.len();
@@ -569,8 +583,18 @@ pub async fn ble_write_string(
 
 #[cfg(test)]
 mod tests {
-    use super::pick_write_type;
+    use super::{pick_write_type, unique_characteristic, NUS_TX_CHAR_UUID};
     use btleplug::api::{CharPropFlags, WriteType};
+
+    #[test]
+    fn characteristic_match_must_be_unique() {
+        let uuid = NUS_TX_CHAR_UUID;
+        assert!(unique_characteristic(std::iter::empty::<u8>(), uuid).is_err());
+        assert_eq!(unique_characteristic([1].into_iter(), uuid).unwrap(), 1);
+        let error = unique_characteristic([1, 2].into_iter(), uuid).unwrap_err();
+        assert!(error.contains("无法唯一确定目标"));
+        assert!(error.contains(&uuid.to_string()));
+    }
 
     #[test]
     fn explicit_write_type_wins() {

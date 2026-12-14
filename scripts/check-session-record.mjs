@@ -201,6 +201,15 @@ try {
     for (let i = 0; i < 20; i += 1) recorder.record(new Array(100).fill(0x41), i);
     assert.ok(recorder.isTruncated, "超出上限应置截断标记");
     assert.ok(recorder.byteCount <= 1000, `字节数应不超过上限，实际 ${recorder.byteCount}`);
+    recorder.start(0);
+    recorder.record(new Array(999).fill(65), 0);
+    recorder.record([66, 67], 1);
+    recorder.record([68], 2);
+    assert.equal(recorder.byteCount, 999, "超限后不允许较小的数据块跨过缺口继续追加");
+    assert.equal(recorder.chunkCount, 1);
+    recorder.start(3);
+    recorder.record([65], 3);
+    assert.equal(recorder.byteCount, 1, "重新录制应解除截断");
   }
 
   // ---- 7) 损坏文件的处理 ----
@@ -319,6 +328,65 @@ try {
     console.log("  RTT 按通道回放：两通道交错半帧各自拼回，未串流");
   }
 
+  {
+    const { replaySession } = await server.ssrLoadModule("/src/lib/sessionCapture.ts");
+    const chartConfig = {
+      ...DEFAULT_CHART_CONFIG,
+      enabled: true,
+      parseMode: "json",
+      channels: [{ key: "v", name: "V", color: "#333", visible: true, role: "y" }],
+    };
+    const recorder = new SessionRecorder();
+    recorder.start(0);
+    const put = (t, ch, text) => recorder.record(Array.from(encoder.encode(text)), t, ch);
+    put(0, 0, '{"v":');
+    put(5, 1, '{"v":2}');
+    put(9, 0, "1}");
+    put(19, 0, '{"v":3}');
+    put(21, 1, '{"v":4}');
+    const framing = { ...DEFAULT_RX_FRAMING, mode: "timeout", idleMs: 10 };
+    const replay = replaySession(recorder.serialize({ source: "rtt", chartConfig, framing }));
+    assert.deepEqual(
+      replay.result.telemetryBatch.points.map((p) => [p.timestamp, p.values.v]),
+      [
+        [15, 2],
+        [19, 1],
+        [29, 3],
+        [31, 4],
+      ],
+      "独立的空闲窗口须按录制时间断帧，并按时间合并"
+    );
+    recorder.start(0);
+    put(1, 0, '{"v":1}\n');
+    put(2, 1, '{"v":2}\n');
+    put(2, 0, '{"v":3}\n');
+    const points = replaySession(recorder.serialize({ source: "rtt", chartConfig })).result.telemetryBatch.points;
+    assert.deepEqual(
+      points.map((p) => p.values.v),
+      [1, 2, 3],
+      "同一时间戳应保持通道交错到达顺序"
+    );
+  }
+  {
+    // 使用工具栏实际的停止路径，不能只测未清空的 SessionRecorder.serialize。
+    const { captureSessionChunk, finishSessionRecording, getSessionStats } =
+      await server.ssrLoadModule("/src/lib/sessionCapture.ts");
+    for (const source of ["serial", "bluetooth", "rtt"]) {
+      const module = await server.ssrLoadModule(`/src/stores/${source}Store.ts`);
+      const store = module[`use${source[0].toUpperCase()}${source.slice(1)}Store`];
+      const { setSessionRecording, chartConfig, rxFraming } = store.getState();
+      setSessionRecording(true);
+      captureSessionChunk(source, [0, 65, 255], Date.now(), source === "rtt" ? 2 : undefined);
+      const { content, stats } = finishSessionRecording(source, chartConfig, rxFraming, setSessionRecording);
+      assert.equal(store.getState().sessionRecording, false);
+      assert.equal(getSessionStats(source).empty, true);
+      assert.equal(stats.byteCount, 3);
+      const saved = parseSessionFile(content);
+      assert.deepEqual(saved.header.framing, rxFraming);
+      assert.deepEqual(saved.chunks[0].d, [0, 65, 255]);
+      assert.equal(saved.chunks[0].ch, source === "rtt" ? 2 : undefined);
+    }
+  }
   console.log("会话录制与回放检查通过");
 } finally {
   await server.close();

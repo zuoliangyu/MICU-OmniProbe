@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { useBluetoothStore } from "@/stores/bluetoothStore";
-import { TEXT_FRAME_IDLE_MS, TextFrameStream } from "@/lib/dataFraming";
+import { textFrameIdleMs, TextFrameStream } from "@/lib/dataFraming";
 import type { BleDataEvent, BleStatusEvent, BleLine } from "@/lib/bleTypes";
 import { TelemetryIngestionBuffer, TelemetryParseDispatcher } from "@/lib/chartIngestion";
 import { getChartParser } from "@/lib/parseChartData";
@@ -114,7 +114,7 @@ export function useBluetoothEvents() {
       clearIdleFlush();
       // 超时分帧模式下，空闲时长由用户配置决定；其余模式用固定兜底值刷出无换行残帧
       const framing = useBluetoothStore.getState().rxFraming;
-      const delay = framing.mode === "timeout" ? Math.max(5, framing.idleMs) : TEXT_FRAME_IDLE_MS;
+      const delay = textFrameIdleMs(framing);
       idleFlushTimerRef.current = window.setTimeout(flushPending, delay);
     };
 

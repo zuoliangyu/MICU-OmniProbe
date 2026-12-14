@@ -1,6 +1,7 @@
 import { useSerialStore } from "@/stores/serialStore";
 import { useLogStore } from "@/stores/logStore";
 import { stopSerial, startSerial, clearSerialBuffer } from "@/lib/tauri";
+import { startSerialSimulation, stopSerialSimulation } from "@/lib/serialSimulation";
 import { Button } from "@/components/ui/button";
 import { DataViewSwitch, SegmentedControl, type SegmentedOption } from "@/components/ui/segmented-control";
 import { Input } from "@/components/ui/input";
@@ -151,7 +152,12 @@ export function SerialToolbar() {
     }
 
     try {
-      await startSerial(10);
+      const { activeSourceType, simulationConfig } = useSerialStore.getState();
+      if (activeSourceType === "simulation") {
+        startSerialSimulation(simulationConfig);
+      } else {
+        await startSerial(10);
+      }
       setRunning(true);
       addLog("info", "串口数据接收已启动");
     } catch (error) {
@@ -162,7 +168,11 @@ export function SerialToolbar() {
   // Stop serial polling
   const handleStop = async () => {
     try {
-      await stopSerial();
+      if (useSerialStore.getState().activeSourceType === "simulation") {
+        stopSerialSimulation();
+      } else {
+        await stopSerial();
+      }
       setRunning(false);
       addLog("info", "串口数据接收已停止");
     } catch (error) {
@@ -348,7 +358,8 @@ export function SerialToolbar() {
                     onReplayed={(result, config) => {
                       const state = useSerialStore.getState();
                       state.setChartConfig(config);
-                      state.commitSerialReceiveBatch(result);
+                      state.addChartDataBatch(result.telemetryBatch.points);
+                      state.incrementParseCounts(result.telemetryBatch.success, result.telemetryBatch.fail);
                     }}
                   />
                   <AiBridgeControl source="serial" parsingEnabled={chartConfig.enabled} />

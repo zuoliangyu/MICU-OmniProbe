@@ -162,6 +162,19 @@ try {
     console.log("  电平之上的小幅抖动不会反复触发（边沿判定天然只在穿越时成立）");
   }
 
+  {
+    const { stepTriggerCapture } = await server.ssrLoadModule("/src/lib/triggerCapture.ts");
+    const d = new TriggerDetector();
+    const config = cfg({ mode: "normal", condition: "rising", level: 3, preSamples: 1, postSamples: 2, view: "window" });
+    const data = [0, 5, 0, 6, 7].map((v, timestamp) => ({ timestamp, values: { v } }));
+    const first = stepTriggerCapture(d, data.slice(0, 4), data.slice(0, 4), 4, config);
+    assert.equal(first.triggeredAt, 1, "同批下一次捕获尚未完成时，标记仍属于前一次窗口");
+    assert.deepEqual(first.triggerCapture.chartData, data.slice(0, 3));
+    const second = stepTriggerCapture(d, data, data, 1, config);
+    assert.equal(second.triggeredAt, 3);
+    assert.deepEqual(second.triggerCapture.chartData, data.slice(2));
+  }
+
   // ---- 10) 触发点时间戳：用时间戳而非下标，滚动裁剪后仍然有效 ----
   {
     const d = new TriggerDetector();

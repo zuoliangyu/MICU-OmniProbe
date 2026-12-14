@@ -92,6 +92,7 @@ export interface SerialDataChunk {
 }
 
 export interface SerialDataEvent {
+  simulationId?: number;
   chunks: SerialDataChunk[];
   direction: "rx" | "tx";
 }

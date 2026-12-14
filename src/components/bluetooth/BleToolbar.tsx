@@ -175,6 +175,7 @@ export function BleToolbar() {
                       recording={sessionRecording}
                       setRecording={setSessionRecording}
                       getChartConfig={() => useBluetoothStore.getState().chartConfig}
+                      getFraming={() => useBluetoothStore.getState().rxFraming}
                       onBeforeReplay={() => useBluetoothStore.getState().clearChartData()}
                       onReplayed={(result, config) => {
                         const state = useBluetoothStore.getState();

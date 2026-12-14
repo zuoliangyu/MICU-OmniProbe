@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-3.3.0-blue" alt="Version 3.3.0" />
+  <img src="https://img.shields.io/badge/version-3.3.1-blue" alt="Version 3.3.1" />
   <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT License" />
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey" alt="Windows Linux macOS" />
 </p>
@@ -87,6 +87,13 @@ MICU-OmniProbe 把嵌入式开发中经常分散在多个软件里的工作流�
 </table>
 
 > 串口相关截图使用应用内置的“模拟数据”生成，无需连接硬件即可复现；RTT、烧录和调试截图使用演示数据。
+
+## 3.3.1 更新重点
+
+- **录制保存失败后可重试**。修复了「停止并保存」可能只写入文件头的问题。取消保存或写入失败后，可在退出应用前重试。回放按录制时的空闲间隔分帧，RTT 多通道数据按时间合并。
+- **自定义擦除前可预览实际扇区范围**。烧录工作台会完整校验十六进制地址。更改 Pack 目录后，当前会话继续使用原目录，重启后切换。
+- **RTT 启动时不再清空已入队的命令**。从模拟数据切换到蓝牙 SPP 时，模拟采集自动停止。BLE 无法唯一确定目标特征时会提示并停止操作。
+- **CAN FD 长帧可跨包接收**。修复了总线负载偏高的问题，减少 JustFloat 帧尾误判，并校正连续触发时的波形标记。
 
 ## 3.3.0 更新重点
 
@@ -429,7 +436,7 @@ Windows 也可以直接运行：
 
 ## 版本、反馈与贡献
 
-- 当前版本：`3.3.0`
+- 当前版本：`3.3.1`
 - 完整变化：[CHANGELOG.md](CHANGELOG.md)
 - 问题与建议：[GitHub Issues](https://github.com/zuoliangyu/MICU-OmniProbe/issues)
 - 项目仓库：[zuoliangyu/MICU-OmniProbe](https://github.com/zuoliangyu/MICU-OmniProbe)

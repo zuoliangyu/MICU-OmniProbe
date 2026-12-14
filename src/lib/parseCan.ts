@@ -32,6 +32,8 @@ type ParsedSlcanLine = Omit<SlcanFrame, "timestamp">;
 
 const SLCAN_MARKERS = new Set(["t", "T", "r", "R", "d", "D", "b", "B"]);
 const CAN_FD_LENGTHS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 32, 48, 64] as const;
+// 帧类型 + 扩展 ID + DLC + 64 字节十六进制数据 + 可选时间戳，末尾 CR/LF 可能单独到达。
+const MAX_SLCAN_LINE_LENGTH = 1 + 8 + 1 + 64 * 2 + 4;
 const SLCAN_BITRATE_COMMANDS = new Map([
   [10_000, "S0"],
   [20_000, "S1"],
@@ -214,7 +216,7 @@ export class SlcanStream {
     }
 
     this.pending = this.pending.slice(start);
-    if (this.pending.length > 128) {
+    if (this.pending.length > MAX_SLCAN_LINE_LENGTH) {
       this.pending = "";
       invalidFrames += 1;
     }
@@ -311,7 +313,7 @@ export function calculateCanLoad(
 
   for (const sample of samples) {
     const frame = sample.canFrame;
-    if (!frame || sample.timestamp < cutoff || sample.timestamp > now + 1_000) continue;
+    if (!frame || sample.timestamp <= cutoff || sample.timestamp > now) continue;
     frameCount += 1;
     totalBits += frame.estimatedBits;
     totalBytes += frame.data.length;

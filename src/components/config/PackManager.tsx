@@ -92,8 +92,7 @@ export function PackManager() {
 
       if (selected) {
         await setCustomPacksDirectory(selected as string);
-        await loadPacksDirectory();
-        addLog("success", `Pack目录已更改为: ${selected}`);
+        addLog("success", `重启后将使用 Pack 目录 ${selected}`);
         addLog("info", "请重启应用以使更改生效");
       }
     } catch (error) {
@@ -104,8 +103,7 @@ export function PackManager() {
   const handleResetDirectory = async () => {
     try {
       await setCustomPacksDirectory(null);
-      await loadPacksDirectory();
-      addLog("success", "Pack目录已重置为默认位置");
+      addLog("success", "重启后将使用默认 Pack 目录");
       addLog("info", "请重启应用以使更改生效");
     } catch (error) {
       addLog("error", `重置Pack目录失败: ${error}`);
@@ -229,21 +227,27 @@ export function PackManager() {
   };
 
   // Delete Pack
-  const handleDelete = async (packName: string) => {
+  const handleDelete = async (pack: PackInfo) => {
+    const packName = pack.name;
     addLog("info", `准备删除Pack: ${packName}`);
 
-    if (!confirm(`确定要删除Pack "${packName}" 吗？\n\n删除后需要重新导入才能使用。`)) {
+    if (
+      !confirm(
+        `确定从 ${packsDirectory} 删除 ${pack.vendor} ${packName} v${pack.version} 吗？\n\n删除后需要重新导入才能使用。`
+      )
+    ) {
       addLog("info", "取消删除操作");
       return;
     }
 
     try {
       addLog("info", `正在删除Pack: ${packName}`);
-      await deletePack(packName);
+      await deletePack(pack, packsDirectory);
       addLog("success", `成功删除Pack: ${packName}`);
       await loadPacks();
     } catch (error) {
       addLog("error", `删除Pack失败: ${error}`);
+      await loadPacks();
     }
   };
 
@@ -267,10 +271,10 @@ export function PackManager() {
         )}
       >
         <CollapsibleTrigger asChild>
-          <CardHeader className="py-3 cursor-pointer hover:bg-accent/50 transition-colors">
+          <CardHeader className="px-3 py-3 cursor-pointer hover:bg-accent/50 transition-colors">
             <div className="flex items-center justify-between">
-              <div className="flex min-w-0 items-center gap-2">
-                <Package className="h-4 w-4" />
+              <div className="flex min-w-0 items-center gap-1">
+                {packs.length === 0 && <Package className="h-4 w-4" />}
                 <CardTitle className="truncate whitespace-nowrap text-sm" title="CMSIS-Pack 管理">
                   Pack 管理
                 </CardTitle>
@@ -284,7 +288,7 @@ export function PackManager() {
                     e.stopPropagation();
                     setShowDirectorySettings(!showDirectorySettings);
                   }}
-                  className="gap-1 h-7"
+                  className="h-7 w-7 p-0"
                   title="Pack 目录设置"
                   aria-label="Pack 目录设置"
                 >
@@ -297,7 +301,7 @@ export function PackManager() {
                     handleImport();
                   }}
                   disabled={importing || loading}
-                  className="gap-1 h-7"
+                  className="gap-1 h-7 px-2"
                 >
                   <Upload className="h-3 w-3" />
                   {importing ? "导入中..." : "导入"}
@@ -318,7 +322,7 @@ export function PackManager() {
             {showDirectorySettings && (
               <div className="border rounded-lg p-3 space-y-2 bg-muted/30">
                 <div className="flex items-center justify-between">
-                  <span className="text-sm font-medium">Pack存储目录</span>
+                  <span className="text-sm font-medium">当前 Pack 目录</span>
                   <div className="flex gap-2">
                     <Button size="sm" variant="outline" onClick={handleChangeDirectory} className="h-7 gap-1">
                       <FolderOpen className="h-3 w-3" />
@@ -404,8 +408,9 @@ export function PackManager() {
                         onClick={(e) => {
                           e.preventDefault();
                           e.stopPropagation();
-                          handleDelete(pack.name);
+                          void handleDelete(pack);
                         }}
+                        disabled={!packsDirectory || importing || loading}
                         title="删除Pack"
                       >
                         <Trash2 className="h-3 w-3" />

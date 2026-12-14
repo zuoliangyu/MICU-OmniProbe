@@ -157,7 +157,12 @@ try {
     const malformed = [0x01, 0x02, 0x03, ...TAIL]; // 3 字节载荷
     const result = pipeline.ingest({ direction: "rx", chunks: [{ data: malformed, timestamp: 3000 }] }, config);
     assert.equal(result.telemetryBatch.points.length, 0, "错帧不应产出数据点");
-    assert.ok(result.telemetryBatch.fail > 0, "错帧应被计入 fail");
+    const recovered = pipeline.ingest(
+      { direction: "rx", chunks: [{ data: [...frame(7), ...frame(8)], timestamp: 3001 }] },
+      config
+    );
+    assert.equal(result.telemetryBatch.fail + recovered.telemetryBatch.fail, 1, "恢复同步后应只计一次错帧");
+    assert.deepEqual(recovered.telemetryBatch.points[0].values, { ch1: 7 });
   }
 
   // 4d) 发送方向不应参与字节流解析（发出去的不是设备上报的遥测）

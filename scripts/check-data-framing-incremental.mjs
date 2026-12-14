@@ -220,6 +220,17 @@ try {
     );
   }
 
+  {
+    const stream = new TextFrameStream();
+    const block = new Array(4096).fill(65);
+    const lines = [];
+    for (let i = 0; i < 256; i++) lines.push(...stream.ingest(block, i, "rx", { mode: "timeout" }));
+    assert.equal(lines.length, 1);
+    assert.equal(lines[0].rawData.length, 1 << 20);
+    stream.ingest([66], 257, "rx", { mode: "timeout" });
+    assert.equal(stream.flush()[0].text, "B");
+    assert.equal(block.length, 4096, "不可修改共享的原始录制块");
+  }
   console.log("增量分帧检查通过");
 } finally {
   await server.close();

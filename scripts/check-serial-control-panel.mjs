@@ -36,8 +36,14 @@ try {
   const { createImuFusionState, estimateGyroBias, ImuFusionProcessor, updateImuFusion } =
     await server.ssrLoadModule("/src/lib/imuFusion.ts");
   const { parseHexBytes } = await server.ssrLoadModule("/src/lib/serialSend.ts");
-  const { createSimulationSample, normalizeSimulationConfig, resolveSimulationSampleRange } =
-    await server.ssrLoadModule("/src/lib/serialSimulation.ts");
+  const {
+    createSimulationSample,
+    normalizeSimulationConfig,
+    resolveSimulationSampleRange,
+    startSerialSimulation,
+    stopSerialSimulation,
+    isCurrentSimulation,
+  } = await server.ssrLoadModule("/src/lib/serialSimulation.ts");
   const { formatTimestamp } = await server.ssrLoadModule("/src/lib/formatters.ts");
 
   const timestamp = new Date(2026, 6, 24, 15, 44, 34, 123).getTime();
@@ -120,6 +126,23 @@ try {
     waveform: "sine",
     xyPattern: "circle",
   };
+  const previousWindow = globalThis.window;
+  const emitted = [];
+  globalThis.window = { __TAURI_INTERNALS__: { invoke: async (_, args) => emitted.push(args.payload) } };
+  try {
+    startSerialSimulation(simulationConfig);
+    const first = emitted.at(-1).simulationId;
+    assert.ok(isCurrentSimulation(first));
+    stopSerialSimulation();
+    assert.ok(!isCurrentSimulation(first));
+    startSerialSimulation(simulationConfig);
+    assert.ok(!isCurrentSimulation(first));
+    assert.ok(isCurrentSimulation(emitted.at(-1).simulationId));
+  } finally {
+    stopSerialSimulation();
+    if (previousWindow === undefined) delete globalThis.window;
+    else globalThis.window = previousWindow;
+  }
   const imuSample = createSimulationSample(simulationConfig, 0, () => 0.5);
   assert.deepEqual(Object.keys(imuSample), ["ax", "ay", "az", "gx", "gy", "gz"]);
   assert.ok(Object.values(imuSample).every(Number.isFinite));

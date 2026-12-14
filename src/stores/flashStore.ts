@@ -31,7 +31,7 @@ interface FlashState {
 
   // 自定义烧录地址
   useCustomAddress: boolean;
-  customFlashAddress: number;
+  customFlashAddress: string;
 
   // 操作
   setFirmwarePath: (path: string | null) => void;
@@ -42,7 +42,7 @@ interface FlashState {
   setResetAfterFlash: (reset: boolean) => void;
   setEraseMode: (mode: EraseMode) => void;
   setUseCustomAddress: (use: boolean) => void;
-  setCustomFlashAddress: (address: number) => void;
+  setCustomFlashAddress: (address: string) => void;
   reset: () => void;
 }
 
@@ -61,7 +61,7 @@ export const useFlashStore = create<FlashState>((set, get) => {
     eraseMode: savedSettings.eraseMode,
 
     useCustomAddress: false,
-    customFlashAddress: 0x08000000,
+    customFlashAddress: "0x08000000",
 
     setFirmwarePath: (firmwarePath) => set({ firmwarePath }),
 

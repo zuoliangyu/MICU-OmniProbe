@@ -57,6 +57,10 @@ export async function eraseChip(eraseMode?: EraseMode): Promise<void> {
   return await invoke("erase_chip", { options: eraseMode ? { erase_mode: eraseMode } : null });
 }
 
+export async function previewEraseSector(address: number, size: number): Promise<{ address: number; size: number }> {
+  return await invoke("preview_erase_sector", { options: { address, size } });
+}
+
 export async function eraseSector(address: number, size: number): Promise<void> {
   return await invoke("erase_sector", { options: { address, size } });
 }
@@ -158,8 +162,8 @@ export async function listImportedPacks(): Promise<PackInfo[]> {
   return await invoke<PackInfo[]>("list_imported_packs");
 }
 
-export async function deletePack(packName: string): Promise<void> {
-  return await invoke("delete_pack", { packName });
+export async function deletePack(pack: PackInfo, directory: string): Promise<void> {
+  return await invoke("delete_pack", { pack, directory });
 }
 
 export async function getPackScanReport(packName: string): Promise<PackScanReport> {

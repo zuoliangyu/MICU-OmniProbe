@@ -10,6 +10,7 @@ import { SessionRecorder, parseSessionFile, type SessionHeader, type SessionSour
 import type { RxFramingSettings } from "./serialTypes";
 import type { ChartConfig } from "./chartTypes";
 import { DEFAULT_RX_FRAMING } from "./serialTypes";
+import { textFrameIdleMs } from "./dataFraming";
 
 const recorders: Record<SessionSource, SessionRecorder> = {
   serial: new SessionRecorder(),
@@ -61,6 +62,19 @@ export function serializeSession(
   return recorders[source].serialize({ source, chartConfig, framing, note });
 }
 
+/** 停止会清空录制器。只有在快照生成成功后才能通知 store 停止采集。 */
+export function finishSessionRecording(
+  source: SessionSource,
+  chartConfig: ChartConfig,
+  framing: RxFramingSettings,
+  setRecording: (recording: boolean) => void
+) {
+  const stats = getSessionStats(source);
+  const content = stats.empty ? "" : serializeSession(source, chartConfig, framing);
+  setRecording(false);
+  return { stats, content };
+}
+
 export interface SessionReplayResult {
   header: SessionHeader;
   /** 回放产出的合并结果，可直接交给 store 提交 */
@@ -85,36 +99,37 @@ export function replaySession(text: string, overrideConfig?: ChartConfig): Sessi
   const chartConfig = overrideConfig ?? session.header.chartConfig;
   const framing = session.header.framing ?? DEFAULT_RX_FRAMING;
 
-  // 按通道分组；无通道号的归到 -1 这一组（串口与 BLE 只有这一组）
-  const byChannel = new Map<number, { data: number[]; timestamp: number }[]>();
-  for (const chunk of session.chunks) {
-    const key = chunk.ch ?? -1;
-    const group = byChannel.get(key);
-    if (group) group.push({ data: chunk.d, timestamp: chunk.t });
-    else byChannel.set(key, [{ data: chunk.d, timestamp: chunk.t }]);
-  }
-
+  // 按文件中的到达顺序驱动各自的管线。空闲断帧也使用录制时间轴，不读取回放机器的时钟。
+  const streams = new Map<number, { pipeline: SerialReceivePipeline; deadline: number }>();
+  const delay = textFrameIdleMs(framing);
+  const config = { framing, chartConfig };
   const results: SerialReceiveResult[] = [];
-  let effectiveConfig = chartConfig;
-
-  for (const chunks of byChannel.values()) {
-    const pipeline = new SerialReceivePipeline();
-    for (const chunk of chunks) {
-      const result = pipeline.ingest({ direction: "rx", chunks: [chunk] }, { framing, chartConfig: effectiveConfig });
-      // 二进制解析器首帧才能确定通道数，之后的块要沿用推断出的通道
-      if (result.detectedChannels) {
-        effectiveConfig = { ...effectiveConfig, channels: result.detectedChannels };
-      }
-      results.push(result);
+  for (const { ch, d, t } of session.chunks) {
+    const key = ch ?? -1;
+    let stream = streams.get(key);
+    if (!stream) {
+      stream = { pipeline: new SerialReceivePipeline(), deadline: t + delay };
+      streams.set(key, stream);
+    } else if (t >= stream.deadline) {
+      results.push(stream.pipeline.flushPending(config, stream.deadline));
     }
-    // 刷出末尾残帧，否则最后一行没有换行符时会丢
-    results.push(pipeline.flushPending({ framing, chartConfig: effectiveConfig }));
+    stream.deadline = t + delay;
+    const result = stream.pipeline.ingest({ direction: "rx", chunks: [{ data: d, timestamp: t }] }, config);
+    if (result.detectedChannels) config.chartConfig = { ...config.chartConfig, channels: result.detectedChannels };
+    results.push(result);
   }
+  for (const { pipeline, deadline } of streams.values()) results.push(pipeline.flushPending(config, deadline));
 
+  const result = mergeSerialReceiveResults(results);
+  // 空闲帧可能晚于另一通道的完整帧被刷出。稳定排序保留同一时刻的原始先后顺序。
+  if (streams.size > 1) {
+    result.telemetryBatch.points.sort((a, b) => a.timestamp - b.timestamp);
+    result.lines.sort((a, b) => a.timestamp.getTime() - b.timestamp.getTime());
+  }
   return {
     header: session.header,
-    result: mergeSerialReceiveResults(results),
+    result,
     chunkCount: session.chunks.length,
-    channels: [...byChannel.keys()].filter((key) => key >= 0).sort((a, b) => a - b),
+    channels: [...streams.keys()].filter((key) => key >= 0).sort((a, b) => a - b),
   };
 }

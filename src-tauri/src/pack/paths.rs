@@ -5,6 +5,13 @@ use crate::app_config;
 use directories::ProjectDirs;
 use std::path::PathBuf;
 
+// 本次运行内所有 Pack 操作共用同一根目录，设置仅在下次启动时读取。
+pub(crate) static ACTIVE_PACKS_DIR: std::sync::LazyLock<PathBuf> = std::sync::LazyLock::new(resolve_packs_dir);
+
+pub fn get_packs_dir() -> PathBuf {
+    ACTIVE_PACKS_DIR.clone()
+}
+
 /// 获取 Pack 数据目录
 ///
 /// 优先级：
@@ -12,7 +19,7 @@ use std::path::PathBuf;
 /// 2. Linux: XDG 标准目录 ~/.local/share/micu-omniprobe/packs
 ///    （若存在旧目录 ~/.local/share/zuolan-daplink/packs 则继续沿用，便于平滑迁移）
 /// 3. 其他平台: 可执行文件同级目录 <exe_dir>/data/packs
-pub fn get_packs_dir() -> PathBuf {
+fn resolve_packs_dir() -> PathBuf {
     // 1. 优先使用用户自定义路径
     if let Some(custom_dir) = app_config::get_custom_packs_dir() {
         log::info!("使用自定义Pack目录: {:?}", custom_dir);

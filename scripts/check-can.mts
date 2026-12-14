@@ -82,6 +82,19 @@ assert.equal(first.frames.length, 0);
 const second = stream.ingest([...joined.slice(7)], 1_001);
 assert.equal(second.frames.length, 2);
 
+for (const header of ["d123F", "B001ABCDEF"]) {
+  const packet = [...new TextEncoder().encode(header + "AB".repeat(64) + "1234\r")];
+  for (let split = 1; split < packet.length; split++) {
+    const decoder = new SlcanStream();
+    const partial = decoder.ingest(packet.slice(0, split), 1_000);
+    assert.equal(partial.invalidFrames, 0, `64 字节 CAN FD 在第 ${split} 字符拆包时应保留残帧`);
+    const complete = decoder.ingest(packet.slice(split), 1_001);
+    assert.equal(complete.frames.length, 1);
+    assert.deepEqual(complete.frames[0].data, Array(64).fill(0xab));
+    assert.equal(complete.frames[0].deviceTimestamp, 0x1234);
+  }
+}
+
 const timed = new SlcanStream();
 const beforeWrap = timed.ingest([...new TextEncoder().encode("t1001AAFFFE\r")], 2_000);
 const afterWrap = timed.ingest([...new TextEncoder().encode("t1001AA0002\r")], 2_001);
@@ -142,6 +155,8 @@ const load = calculateCanLoad(
   [
     { ...point, timestamp: 950 },
     { ...point, timestamp: 1_000 },
+    { ...point, timestamp: 900 },
+    { ...point, timestamp: 1_001 },
     { ...point, timestamp: 800 },
   ],
   { bitrate: 500_000, dataBitrate: 2_000_000, loadWindowMs: 100 },
@@ -151,5 +166,11 @@ assert.equal(load.frameCount, 2);
 assert.equal(load.totalBits, standard.estimatedBits * 2);
 assert.equal(load.perId[0].frameCount, 2);
 assert.equal(load.loadRatio, (standard.estimatedBits * 2) / 50_000);
+
+const regular = Array.from({ length: 1_400 }, (_, timestamp) => ({ ...point, timestamp }));
+for (const now of [1_000, 1_200, 1_399]) {
+  const snapshot = calculateCanLoad(regular, { bitrate: 500_000, dataBitrate: 2_000_000, loadWindowMs: 1_000 }, now);
+  assert.equal(snapshot.framesPerSecond, 1_000, "滑动窗口只应计入 (now - 1000, now] 的帧");
+}
 
 console.log("SLCAN 帧、位域信号和总线负载检查通过");

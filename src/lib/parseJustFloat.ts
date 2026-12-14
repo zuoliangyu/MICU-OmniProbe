@@ -13,6 +13,9 @@ export function parseJustFloatChunk(data: number[], pending: number[] = []): Jus
   let invalidFrames = 0;
   let frameStart = 0;
   let cursor = 0;
+  let candidate = -1;
+  let lastCandidate = -1;
+  let candidateCount = 0;
 
   while (cursor + JUSTFLOAT_TAIL.length <= bytes.length) {
     if (!matchesTail(bytes, cursor)) {
@@ -21,7 +24,20 @@ export function parseJustFloatChunk(data: number[], pending: number[] = []): Jus
     }
 
     const payloadLength = cursor - frameStart;
-    if (payloadLength > 0 && payloadLength % 4 === 0) {
+    if (payloadLength % 4 !== 0) {
+      // 跨两个 float 也可能出现帧尾字节。先找完原有边界，只记录疑似错位的帧尾。
+      if (candidate < 0 || (cursor - lastCandidate) % 4 !== 0) {
+        candidate = cursor;
+        candidateCount = 0;
+      }
+      lastCandidate = cursor;
+      candidateCount++;
+      cursor += JUSTFLOAT_TAIL.length;
+      continue;
+    }
+    candidate = -1;
+    candidateCount = 0;
+    if (cursor > frameStart) {
       frames.push(decodeFloat32Le(bytes, frameStart, cursor));
     } else {
       invalidFrames += 1;
@@ -29,6 +45,18 @@ export function parseJustFloatChunk(data: number[], pending: number[] = []): Jus
 
     cursor += JUSTFLOAT_TAIL.length;
     frameStart = cursor;
+  }
+
+  // 无对齐帧尾且至少三个候选位置相差 4 的倍数，首个视作坏帧结尾，按新边界重放后续帧。
+  if (candidateCount >= 3) {
+    invalidFrames += 1;
+    frameStart = candidate + JUSTFLOAT_TAIL.length;
+    for (cursor = frameStart; cursor <= lastCandidate; cursor += 4) {
+      if (!matchesTail(bytes, cursor)) continue;
+      if (cursor > frameStart) frames.push(decodeFloat32Le(bytes, frameStart, cursor));
+      else invalidFrames += 1;
+      frameStart = cursor + JUSTFLOAT_TAIL.length;
+    }
   }
 
   let nextPending = bytes.slice(frameStart);

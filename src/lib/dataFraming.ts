@@ -9,6 +9,10 @@ export interface PendingTextData {
 
 export const TEXT_FRAME_IDLE_MS = 200;
 
+export function textFrameIdleMs(framing: RxFramingSettings): number {
+  return framing.mode === "timeout" ? Math.max(5, framing.idleMs) : TEXT_FRAME_IDLE_MS;
+}
+
 /**
  * 残帧字节数上限。正常文本行远小于此值；只有在「数据里始终不出现分隔符」
  * （例如按 LF 分帧却收到连续二进制流）时才会触达。没有上限的话，残帧会一直
@@ -96,14 +100,25 @@ export function parseSerialData(
   framing: RxFramingSettings = DEFAULT_RX_FRAMING
 ): { lines: Omit<SerialLine, "id">[]; pending: PendingTextData } {
   const previousLength = pendingBuffer.rawData.length;
-  const fullRawData = previousLength === 0 ? data : pendingBuffer.rawData.concat(data);
   const resolved = resolveDelimiter(framing);
 
-  // timeout 模式不按分隔符切分，交给空闲刷出；此处不解码，text 只在 flush 时才需要
+  // 无分隔符时只追加到本流持有的缓存，避免每个小包都复制整个残帧。
+  // 连续流可能一直没有空闲期，每满 1 MiB 强制分帧，剩余字节继续等待。
   if (resolved === null) {
-    return { lines: [], pending: { rawData: fullRawData } };
+    const lines: Omit<SerialLine, "id">[] = [];
+    let rawData = pendingBuffer.rawData;
+    for (const byte of data) {
+      rawData.push(byte);
+      if (rawData.length >= MAX_PENDING_BYTES) {
+        const text = decodeBytes(rawData, framing.encoding);
+        lines.push({ timestamp: new Date(timestamp), text, level: parseLogLevel(text), rawData, direction });
+        rawData = [];
+      }
+    }
+    return { lines, pending: { rawData } };
   }
 
+  const fullRawData = previousLength === 0 ? data : pendingBuffer.rawData.concat(data);
   // 已扫描过的部分不必重扫，只需回退 delimiter.length-1 个字节覆盖跨分片的分隔符
   const searchFrom = previousLength - resolved.delimiter.length + 1;
   const { frames, rest } = splitBytesByDelimiter(fullRawData, resolved.delimiter, searchFrom);

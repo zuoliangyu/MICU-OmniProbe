@@ -617,8 +617,8 @@ pub async fn list_imported_packs() -> AppResult<Vec<PackInfo>> {
 }
 
 #[tauri::command]
-pub async fn delete_pack(pack_name: String) -> AppResult<()> {
-    blocking(move || PackManager::new()?.delete_pack(&pack_name)).await
+pub async fn delete_pack(pack: PackInfo, directory: String) -> AppResult<()> {
+    blocking(move || PackManager::new()?.delete_pack(&pack, Path::new(&directory))).await
 }
 
 /// 获取Pack扫描报告

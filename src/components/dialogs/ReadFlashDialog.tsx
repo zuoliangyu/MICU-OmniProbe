@@ -12,6 +12,7 @@ import { Label } from "@/components/ui/label";
 import { Input } from "@/components/ui/input";
 import type { MemoryRegion } from "@/lib/types";
 import { formatBytes, formatHex } from "@/lib/utils";
+import { parseFlashHex } from "@/lib/flashAddress";
 
 /** 后端单次读取上限（与 read_flash 保持一致） */
 const MAX_READ_SIZE = 64 * 1024 * 1024;
@@ -22,11 +23,6 @@ interface ReadFlashDialogProps {
   /** 芯片的 Flash 区域，第一个作为默认读取范围 */
   regions: MemoryRegion[];
   onConfirm: (address: number, size: number) => void;
-}
-
-function parseHex(value: string): number {
-  const digits = value.trim().replace(/^0x/i, "");
-  return /^[0-9a-f]+$/i.test(digits) ? parseInt(digits, 16) : NaN;
 }
 
 export function ReadFlashDialog({ open, onOpenChange, regions, onConfirm }: ReadFlashDialogProps) {
@@ -58,9 +54,9 @@ export function ReadFlashDialog({ open, onOpenChange, regions, onConfirm }: Read
   };
 
   const handleConfirm = () => {
-    const addr = parseHex(address);
-    const sz = parseHex(size);
-    if (isNaN(addr) || isNaN(sz) || sz <= 0) {
+    const addr = parseFlashHex(address);
+    const sz = parseFlashHex(size);
+    if (addr === undefined || sz === undefined || sz <= 0) {
       setError("请输入有效的起始地址和长度（十六进制）");
       return;
     }
@@ -72,7 +68,7 @@ export function ReadFlashDialog({ open, onOpenChange, regions, onConfirm }: Read
     onOpenChange(false);
   };
 
-  const parsedSize = parseHex(size);
+  const parsedSize = parseFlashHex(size) ?? NaN;
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>

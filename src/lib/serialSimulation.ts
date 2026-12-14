@@ -2,6 +2,7 @@ import { emit } from "@tauri-apps/api/event";
 import type { SerialDataEvent, SimulationSerialConfig } from "@/lib/serialTypes";
 
 let simulationTimer: ReturnType<typeof setInterval> | null = null;
+let simulationGeneration = 0;
 
 const MAX_SIMULATION_CATCH_UP_SECONDS = 1;
 
@@ -92,6 +93,10 @@ export function createSimulationSample(
   );
 }
 
+export function isCurrentSimulation(id: number) {
+  return simulationTimer !== null && id === simulationGeneration;
+}
+
 export function stopSerialSimulation() {
   if (simulationTimer !== null) {
     clearInterval(simulationTimer);
@@ -114,6 +119,7 @@ export function resolveSimulationSampleRange(
 
 export function startSerialSimulation(config: SimulationSerialConfig) {
   stopSerialSimulation();
+  const simulationId = ++simulationGeneration;
   const normalized = normalizeSimulationConfig(config);
   const encoder = new TextEncoder();
   const startedAt = performance.now();
@@ -136,11 +142,11 @@ export function startSerialSimulation(config: SimulationSerialConfig) {
     }
     emittedSampleCount = endIndex;
     if (chunks.length > 0) {
-      void emit<SerialDataEvent>("serial-data", { chunks, direction: "rx" });
+      void emit<SerialDataEvent>("serial-data", { chunks, direction: "rx", simulationId });
     }
   };
 
-  pushDueSamples();
   simulationTimer = setInterval(pushDueSamples, 1000 / normalized.sampleRateHz);
+  pushDueSamples();
   return normalized;
 }

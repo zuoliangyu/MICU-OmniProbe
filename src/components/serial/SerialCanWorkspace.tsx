@@ -33,10 +33,12 @@ export function SerialCanWorkspace({ chart }: SerialCanWorkspaceProps) {
   );
   const canBus = chartConfig.canBus;
   const addLog = useLogStore((state) => state.addLog);
-  const [now, setNow] = useState(0);
+  const [now, setNow] = useState(Date.now);
   const [history, setHistory] = useState<LoadHistoryPoint[]>([]);
   const canSamples = useMemo(() => chartData.filter((sample) => sample.canFrame), [chartData]);
-  const snapshot = useMemo(() => calculateCanLoad(canSamples, canBus, now), [canBus, canSamples, now]);
+  // 来帧时窗口跟随最新帧，空闲时由定时器继续推进。
+  const windowEnd = Math.max(now, canSamples[canSamples.length - 1]?.timestamp ?? now);
+  const snapshot = useMemo(() => calculateCanLoad(canSamples, canBus, windowEnd), [canBus, canSamples, windowEnd]);
   const snapshotRef = useRef(snapshot);
   const initializedRef = useRef(false);
   snapshotRef.current = snapshot;
@@ -48,7 +50,6 @@ export function SerialCanWorkspace({ chart }: SerialCanWorkspaceProps) {
   }, [addLog, canBus]);
 
   useEffect(() => {
-    setNow(Date.now());
     const timer = window.setInterval(() => setNow(Date.now()), 500);
     return () => window.clearInterval(timer);
   }, []);

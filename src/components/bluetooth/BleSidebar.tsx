@@ -27,6 +27,7 @@ import {
 import type { BleCharacteristic, BleDeviceInfo, BluetoothConnectionMode } from "@/lib/bleTypes";
 import type { SerialPortInfo } from "@/lib/serialTypes";
 import { filterBluetoothSppPorts } from "@/lib/bluetoothSpp";
+import { stopSerialSimulation } from "@/lib/serialSimulation";
 import { cn } from "@/lib/utils";
 import { useShallow } from "zustand/react/shallow";
 
@@ -244,7 +245,11 @@ export function BleSidebar() {
         const baseConfig = serialState.localConfig;
 
         // 如果当前串口已连接（可能连着别的 COM），先断开
-        if (serialState.connected) {
+        if (serialState.activeSourceType === "simulation") {
+          stopSerialSimulation();
+          serialState.setRunning(false);
+          serialState.setConnected(false);
+        } else if (serialState.connected) {
           if (serialState.running) {
             try {
               await stopSerial();

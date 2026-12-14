@@ -84,6 +84,7 @@ pub struct RttState {
 
 #[derive(Default)]
 pub struct RttDownQueue {
+    pub generation: u64,
     /// 当前控制块的下行通道号；未运行时为空
     pub channels: Vec<usize>,
     pub pending: std::collections::VecDeque<(usize, Vec<u8>)>,
@@ -101,6 +102,24 @@ impl RttDownQueue {
 }
 
 impl RttState {
+    /// 必须持锁检查代次，避免旧轮询器在新一轮开始后重置其队列。
+    pub fn configure_down(&self, generation: u64, channels: Vec<usize>) -> bool {
+        let mut down = self.down.lock();
+        if !self.run.is_current(generation) {
+            return false;
+        }
+        down.generation = generation;
+        down.reset(channels);
+        true
+    }
+
+    pub fn clear_down(&self, generation: u64) {
+        let mut down = self.down.lock();
+        if down.generation == generation {
+            down.reset(Vec::new());
+        }
+    }
+
     pub fn is_running(&self) -> bool {
         self.run.is_running()
     }

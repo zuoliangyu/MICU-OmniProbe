@@ -11,7 +11,7 @@ import { formatBytes } from "@/lib/formatters";
 import { publishToAiBridge } from "@/lib/aiBridge";
 import { useAiBridgeStore } from "@/stores/aiBridgeStore";
 import { useShallow } from "zustand/react/shallow";
-import { TEXT_FRAME_IDLE_MS } from "@/lib/dataFraming";
+import { textFrameIdleMs } from "@/lib/dataFraming";
 import { captureSessionChunk } from "@/lib/sessionCapture";
 import { isModbusParseMode } from "@/lib/chartTypes";
 import {
@@ -21,6 +21,7 @@ import {
   shouldAutoPollModbus,
 } from "@/lib/parseModbusRtu";
 import { writeSerialData } from "@/lib/serialSend";
+import { isCurrentSimulation } from "@/lib/serialSimulation";
 
 /**
  * Hook to listen for serial events
@@ -87,13 +88,21 @@ export function useSerialEvents() {
         clearTimeout(idleFlushTimerRef.current);
       }
       const framing = useSerialStore.getState().rxFraming;
-      const delay = framing.mode === "timeout" ? Math.max(5, framing.idleMs) : TEXT_FRAME_IDLE_MS;
+      const delay = textFrameIdleMs(framing);
       idleFlushTimerRef.current = window.setTimeout(flushPendingLine, delay);
     };
 
     // Listen for serial data events
     const unlistenData = listen<SerialDataEvent>("serial-data", (event) => {
       const state = useSerialStore.getState();
+      // 停止后，已投递但仍在 IPC 队列中的模拟帧不能进入下一次采集。
+      const { simulationId } = event.payload;
+      if (
+        simulationId !== undefined &&
+        (state.activeSourceType !== "simulation" || !isCurrentSimulation(simulationId))
+      ) {
+        return;
+      }
 
       // 录制的是原始字节，与解析配置无关；只录接收方向
       if (state.sessionRecording && event.payload.direction === "rx") {

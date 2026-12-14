@@ -11,6 +11,8 @@ import { useChipStore } from "@/stores/chipStore";
 import { useFlashStore } from "@/stores/flashStore";
 import { useLogStore } from "@/stores/logStore";
 import { useFirmwareFile } from "./useFirmwareFile";
+import { parseFlashHex } from "@/lib/flashAddress";
+import { formatHex } from "@/lib/utils";
 
 const PROJECT_FORMAT = "micu-omniprobe-flash-project";
 const PROJECT_VERSION = 1;
@@ -51,7 +53,7 @@ function captureProject(): FlashProject {
       resetAfterFlash: flash.resetAfterFlash,
       eraseMode: flash.eraseMode,
       useCustomAddress: flash.useCustomAddress,
-      customFlashAddress: flash.customFlashAddress,
+      customFlashAddress: parseFlashHex(flash.customFlashAddress),
     },
   };
 }
@@ -87,6 +89,9 @@ function parseProject(content: string): FlashProject {
 
   const device = record(raw.device);
   const flash = record(raw.flash);
+  if (flash.useCustomAddress === true && nonNegativeInt(flash.customFlashAddress) === undefined) {
+    throw new Error("项目的自定义 ROM 地址缺失或无效");
+  }
   return {
     firmwarePath: text(raw.firmwarePath),
     chip: text(raw.chip),
@@ -117,6 +122,10 @@ export function useFlashProject() {
 
   const saveProject = useCallback(async () => {
     const project = captureProject();
+    if (project.flash.useCustomAddress && project.flash.customFlashAddress === undefined) {
+      addLog("error", "请先修正自定义 ROM 地址再保存项目");
+      return;
+    }
     const fileName = project.firmwarePath?.split(/[\\/]/).pop() ?? "";
     const baseName = fileName.replace(/\.[^.]+$/, "") || "flash-project";
     const path = await save({ defaultPath: `${baseName}.omniproj`, filters: PROJECT_FILTERS });
@@ -172,7 +181,7 @@ export function useFlashProject() {
     if (resetAfterFlash !== undefined) flash.setResetAfterFlash(resetAfterFlash);
     if (eraseMode !== undefined) flash.setEraseMode(eraseMode);
     if (useCustomAddress !== undefined) flash.setUseCustomAddress(useCustomAddress);
-    if (customFlashAddress !== undefined) flash.setCustomFlashAddress(customFlashAddress);
+    if (customFlashAddress !== undefined) flash.setCustomFlashAddress(formatHex(customFlashAddress));
 
     if (project.firmwarePath) await selectFirmware(project.firmwarePath);
 

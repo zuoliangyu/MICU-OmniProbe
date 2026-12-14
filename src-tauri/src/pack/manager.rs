@@ -44,7 +44,7 @@ fn safe_zip_extract_path(base: &Path, entry_name: &str) -> AppResult<PathBuf> {
     Ok(base.join(entry_path))
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PackInfo {
     pub name: String,
     pub vendor: String,
@@ -229,7 +229,7 @@ impl PackManager {
             let entry = entry?;
             let path = entry.path();
 
-            if path.is_dir() {
+            if entry.file_type()?.is_dir() {
                 log::debug!("🔍 扫描目录: {:?}", path);
                 // 查找.pdsc文件
                 for pdsc_entry in fs::read_dir(&path)? {
@@ -240,7 +240,9 @@ impl PackManager {
                         log::info!("📄 找到 PDSC 文件: {:?}", pdsc_path);
                         let content = fs::read_to_string(&pdsc_path)?;
                         if let Ok(info) = super::parser::parse_pdsc(&content) {
-                            packs.push(info);
+                            if path.file_name() == Some(std::ffi::OsStr::new(&info.name)) {
+                                packs.push(info);
+                            }
                         }
                         break;
                     }
@@ -258,48 +260,35 @@ impl PackManager {
         Ok(self.packs_dir.join(pack_name))
     }
 
-    pub fn delete_pack(&self, pack_name: &str) -> AppResult<()> {
-        log::info!("=== 开始删除Pack ===");
-        log::info!("Pack名称: {}", pack_name);
-
-        let pack_dir = self.get_pack_dir(pack_name)?;
-        log::info!("Pack目录路径: {:?}", pack_dir);
-
-        if !pack_dir.exists() {
-            log::error!("Pack目录不存在: {:?}", pack_dir);
-            return Err(AppError::PackError(format!("Pack不存在: {}", pack_name)));
+    pub fn delete_pack(&self, pack: &PackInfo, directory: &Path) -> AppResult<()> {
+        let pack_dir = self.get_pack_dir(&pack.name)?;
+        if self.packs_dir != directory
+            || !fs::symlink_metadata(&pack_dir)?.is_dir()
+            || pack_dir.canonicalize()?.parent() != Some(self.packs_dir.canonicalize()?.as_path())
+            || !self.list_packs()?.contains(pack)
+        {
+            return Err(AppError::PackError("Pack 目录或版本已变化，请刷新列表后重试".into()));
         }
-
-        log::info!("Pack目录存在，准备删除");
-
-        // 检查目录权限
-        match fs::metadata(&pack_dir) {
-            Ok(metadata) => {
-                log::info!("目录权限: {:?}", metadata.permissions());
-                log::info!("是否为目录: {}", metadata.is_dir());
-            }
-            Err(e) => {
-                log::error!("无法读取目录元数据: {}", e);
-            }
-        }
-
-        match fs::remove_dir_all(&pack_dir) {
-            Ok(_) => {
-                log::info!("✓ 成功删除Pack目录");
-                Ok(())
-            }
-            Err(e) => {
-                log::error!("删除Pack目录失败: {}", e);
-                log::error!("错误类型: {:?}", e.kind());
-                Err(AppError::PackError(format!("删除Pack失败: {}", e)))
-            }
-        }
+        fs::remove_dir_all(pack_dir)?;
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_directory_is_rejected_before_accessing_pack() {
+        let manager = PackManager {
+            packs_dir: PathBuf::from("active"),
+        };
+        let pack = super::super::parser::parse_pdsc(r#"<package name="Demo" version="1.0"></package>"#).unwrap();
+        assert!(matches!(
+            manager.delete_pack(&pack, Path::new("previous")),
+            Err(AppError::PackError(_))
+        ));
+    }
 
     #[test]
     fn pack_name_rejects_path_tricks() {
