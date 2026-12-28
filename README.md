@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-3.3.1-blue" alt="Version 3.3.1" />
+  <img src="https://img.shields.io/badge/version-3.3.2-blue" alt="Version 3.3.2" />
   <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT License" />
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey" alt="Windows Linux macOS" />
 </p>
@@ -87,6 +87,13 @@ MICU-OmniProbe 把嵌入式开发中经常分散在多个软件里的工作流�
 </table>
 
 > 串口相关截图使用应用内置的“模拟数据”生成，无需连接硬件即可复现；RTT、烧录和调试截图使用演示数据。
+
+## 3.3.2 更新重点
+
+- **一键启动 RTT**。软件会恢复上次成功连接的芯片。确认探针和型号后，直接点「启动」即可连接并接收数据。
+- **减少重复扫描**。自动扫描会先验证上次的控制块地址。Windows 上符合条件的独立 J-Link 连接优先使用 SEGGER 原生 RTT。
+- **扫描和断开有时间上限**。查找控制块最多等待 30 秒，断开最多等待 3 秒。若探针仍被占用，可从「输出日志」旁复制诊断日志路径，重启后也能查看。
+- **AI 数据桥接可随软件启动**。在「更多 → AI」中打开开关即可。每次启动时写入权限均关闭。
 
 ## 3.3.1 更新重点
 
@@ -228,8 +235,8 @@ sudo ./install-udev-rules.sh
 
 ### 使用 RTT
 
-1. 在右侧选择探针和目标芯片。
-2. 点击“连接 RTT”，再点击“启动”；已在烧录工作台连接设备时可直接启动。
+1. 确认右侧的探针和目标芯片。软件会恢复上次成功连接的型号，换板后请重新选择。
+2. 点击「启动」自动连接并接收数据。已有独立 RTT 连接时优先使用它，否则可复用烧录连接。
 3. 在文本、分屏或图表视图中观察数据；固件有下行通道时可在文本区下方向目标发送数据。
 4. 需要时点击启动按钮旁的扫描模式按钮，改用 ELF 符号、指定地址或地址范围定位控制块。
 5. 从“更多”使用智能启用、波形、FFT、图表配置（含滤波）、导出和录制；固件接入步骤随时可从顶栏「接入指南」打开。
@@ -348,7 +355,7 @@ flowchart TB
 
 串口模拟数据源可生成正弦、方波、三角波、锯齿波、噪声、固定值、圆形或李萨如 XY 轨迹，以及三轴/六轴 IMU 数据。模拟数据与真实串口共用日志、解析、图表和控制面板链路，便于在没有设备时搭建和验证界面。
 
-串口、RTT 和蓝牙都可以接入本机 AI 数据桥接，把文本行和图表解析结果以标准批量样本提供给本地 AI 客户端，并配套 AI Skill。默认只读，写操作按来源分别授权。详见 [AI 数据桥接与可视化调参指南](https://zuoliangyu.github.io/MICU-OmniProbe/#/AI_TUNING_GUIDE)。
+串口、RTT 和蓝牙共用本机 AI 数据桥接，向本地 AI 客户端提供文本行和图表解析结果，并配套 AI Skill。在「更多 → AI」中开启「随软件启动 AI 数据桥接」后，下次启动会自动监听已保存的本机端口。默认只读，写操作按来源分别授权。详见 [AI 数据桥接与可视化调参指南](https://zuoliangyu.github.io/MICU-OmniProbe/#/AI_TUNING_GUIDE)。
 
 ## 设备与格式支持
 
@@ -357,7 +364,7 @@ flowchart TB
 - 主要验证：CMSIS-DAP / DAPLINK，支持 DAPv1 HID 与 DAPv2 WinUSB
 - 调试接口：SWD / JTAG
 - probe-rs 支持的 J-Link、ST-Link 等探针理论上可用，但并非所有型号都经过验证
-- Windows J-Link 新增官方运行库接入（Cortex-M / SWD，待实机验证），自动识别并复用现有驱动；安装要求和当前限制见[快速入门](docs/QUICK_START.md#windows-上使用-j-link)
+- Windows 上使用 J-Link 独立连接单核 Cortex-M 时，选择 SWD、Normal 和自动扫描且未开启暂停读取，会优先使用 SEGGER 原生 RTT。原生接口不可用或启动失败时自动尝试通用连接。实机兼容性与启动耗时仍待验证，详见[快速入门](docs/QUICK_START.md#windows-上使用-j-link)
 
 ### 目标芯片
 
@@ -436,7 +443,7 @@ Windows 也可以直接运行：
 
 ## 版本、反馈与贡献
 
-- 当前版本：`3.3.1`
+- 当前版本：`3.3.2`
 - 完整变化：[CHANGELOG.md](CHANGELOG.md)
 - 问题与建议：[GitHub Issues](https://github.com/zuoliangyu/MICU-OmniProbe/issues)
 - 项目仓库：[zuoliangyu/MICU-OmniProbe](https://github.com/zuoliangyu/MICU-OmniProbe)
