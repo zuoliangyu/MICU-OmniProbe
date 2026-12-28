@@ -1,5 +1,5 @@
 //! 仅负责 SEGGER DLL 到 probe-rs 的 Cortex-M / SWD 传输适配。
-//! 芯片描述、复位序列、烧录算法、调试和 RTT 仍由 probe-rs 处理。
+//! 原生 RTT 仅复用打开、切换协议、时钟和关闭操作，不与 DAP 会话并行使用。
 use super::runtime::{self, Api, HardwareStatus, Lease};
 use probe_rs::architecture::arm::{
     sequences::ArmDebugSequence, ArmCommunicationInterface, ArmDebugInterface, ArmError, DapProbe, RawDapAccess,
@@ -16,7 +16,7 @@ pub fn open(serial: u32) -> Result<Probe, String> {
     Ok(Probe::new(open_native(serial, api)?))
 }
 
-fn open_native(serial: u32, api: Arc<Api>) -> Result<NativeProbe, String> {
+pub(super) fn open_native(serial: u32, api: Arc<Api>) -> Result<NativeProbe, String> {
     let lease = Lease::acquire()?;
     // 枚举和打开期间均持有租约，不允许其他线程改变 DLL 当前选择的探针。
     unsafe {
@@ -41,7 +41,7 @@ fn open_native(serial: u32, api: Arc<Api>) -> Result<NativeProbe, String> {
     })
 }
 
-struct NativeProbe {
+pub(super) struct NativeProbe {
     api: Arc<Api>,
     _lease: Lease,
     speed: u32,
@@ -332,8 +332,10 @@ mod tests {
             assert_eq!(status.reset, 1, "关闭会话时必须释放复位引脚");
             assert!(open_native(999, Arc::clone(&api)).unwrap_err().contains("occupied"));
             assert_eq!(unsafe { closes() }, 2);
-            drop(open_native(123, api).unwrap());
+            drop(open_native(123, api.clone()).unwrap());
             assert_eq!(unsafe { closes() }, 3);
+            super::super::rtt::check_mock(api);
+            assert_eq!(unsafe { closes() }, 4);
         }
         std::fs::remove_dir_all(directory).unwrap();
     }

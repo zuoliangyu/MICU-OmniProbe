@@ -38,14 +38,14 @@ export function RttStatusBar() {
         <span>{status.label}</span>
       </div>
 
-      {isRunning && rttInfo && address !== null && address !== undefined && (
+      {isRunning && rttInfo && (
         <>
           <div className="w-px h-3 bg-border" />
           <span
             className="font-mono"
             title={`${rttInfo.located_by}；${rttInfo.session_source === "main" ? "使用烧录连接" : "独立 RTT 连接"}`}
           >
-            控制块 {formatHexAddress(address)}
+            {address == null ? rttInfo.located_by : `控制块 ${formatHexAddress(address)}`}
           </span>
         </>
       )}

@@ -1,4 +1,5 @@
 mod probe;
+pub(crate) mod rtt;
 mod runtime;
 
 use crate::commands::probe::ProbeInfo;

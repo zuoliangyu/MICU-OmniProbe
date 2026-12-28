@@ -5,7 +5,7 @@ import { AiBridgeControl, AiSkillLink } from "@/components/ai/AiBridgeControl";
 import { RxFramingSettingsPanel } from "./RxFramingSettingsPanel";
 import { TriggerSettingsPanel } from "./TriggerSettingsPanel";
 import { useLogStore } from "@/stores/logStore";
-import { useProbeStore } from "@/stores/probeStore";
+import { buildConnectOptions, useProbeStore } from "@/stores/probeStore";
 import { useChipStore } from "@/stores/chipStore";
 import { startRtt, stopRtt, connectRtt, disconnectRtt, getRttConnectionStatus } from "@/lib/tauri";
 import { buildRttStartOptions, formatHexAddress } from "@/lib/rttStart";
@@ -42,6 +42,8 @@ import { SignalWorkspaceControls } from "./SignalWorkspaceControls";
 
 /** 稳定的空数组引用：配置对话框关闭时用它替代 lines，避免订阅到每帧都换 identity 的大数组。 */
 const NO_SAMPLE_LINES: RttLine[] = [];
+// 切换工作台会重建工具栏，上一轮启动的迟到响应不能覆盖新一轮。
+let startAttempt = 0;
 
 export function RttToolbar() {
   const {
@@ -121,27 +123,27 @@ export function RttToolbar() {
   // 仅在图表配置对话框打开时才需要实时样本，关闭时用稳定空引用。
   const chartSampleLines = useRttStore((state) => (chartConfigOpen ? state.lines : NO_SAMPLE_LINES));
   const chartSamples = useMemo(() => recentChartSamples(chartSampleLines), [chartSampleLines]);
-  const { selectedProbe, selectedChipName, settings, mainConnected, mainCoreCount } = useProbeStore(
+  const { selectedProbe, settings, mainConnected, mainCoreCount, probeBusy } = useProbeStore(
     useShallow((state) => ({
       selectedProbe: state.selectedProbe,
-      selectedChipName: state.selectedChipName,
       settings: state.settings,
       mainConnected: state.connected,
+      probeBusy: state.loading,
       mainCoreCount: state.targetInfo?.core_count ?? 1,
     }))
   );
   // 独立 RTT 连接的核心数；未单独连接时借用烧录连接
   const [rttCoreCount, setRttCoreCount] = useState(1);
   const coreCount = rttConnected ? rttCoreCount : mainCoreCount;
-  const canStart = rttConnected || mainConnected;
-  const chipSearchQuery = useChipStore((state) => state.searchQuery);
+  const chipName = useChipStore((state) => state.searchQuery.trim());
+  const canStart = !rttConnecting && !probeBusy && (rttConnected || mainConnected || (!!selectedProbe && !!chipName));
 
   // 检查 RTT 连接状态
   useEffect(() => {
     const checkStatus = async () => {
       try {
         const status = await getRttConnectionStatus();
-        setRttConnected(status.connected);
+        if (!useRttStore.getState().rttConnecting) setRttConnected(status.connected);
       } catch {
         setRttConnected(false);
       }
@@ -156,9 +158,6 @@ export function RttToolbar() {
       return;
     }
 
-    // 优先使用 selectedChipName，如果为空则使用 chipSearchQuery（输入框的值）
-    const chipName = selectedChipName || chipSearchQuery.trim();
-
     if (!chipName) {
       addLog("error", "请先在右侧配置检查器输入目标芯片型号");
       return;
@@ -169,18 +168,17 @@ export function RttToolbar() {
       useProbeStore.getState().setError(null);
       addLog("info", `正在连接 RTT (${chipName})...`);
 
-      const target = await connectRtt({
-        probe_identifier: selectedProbe.probe_id,
-        target: chipName,
-        interface_type: settings.interfaceType === "SWD" ? "Swd" : "Jtag",
-        clock_speed: settings.clockSpeed,
-        connect_mode: settings.connectMode === "Normal" ? "Normal" : "UnderReset",
-      });
+      const { scanMode, haltOnRead } = useRttStore.getState().startSettings;
+      const target = await connectRtt(
+        buildConnectOptions(selectedProbe, chipName, settings),
+        scanMode === "auto" && !haltOnRead
+      );
 
       setRttCoreCount(target.core_count ?? 1);
       setRttConnected(true);
       useChipStore.getState().addRecentChip(chipName);
       addLog("success", `RTT 连接成功: ${chipName}`);
+      return target;
     } catch (error) {
       addLog("error", `RTT 连接失败: ${error}`);
       useProbeStore.getState().setError(String(error));
@@ -192,33 +190,44 @@ export function RttToolbar() {
 
   // RTT 断开
   const handleRttDisconnect = async () => {
+    if (useRttStore.getState().rttConnecting) return;
+    setRttConnecting(true);
+    const store = useRttStore.getState();
+    store.setError(null);
+    if (store.isStarting || (store.isRunning && store.rttInfo?.session_source !== "main")) {
+      setRunning(false);
+    }
+    addLog("info", "正在断开独立 RTT 连接…");
     try {
-      // 借用烧录连接运行时，断开独立连接不影响它；否则后端会随连接一起停止轮询
-      const sharesMain = useRttStore.getState().rttInfo?.session_source === "main";
-      if ((isRunning || isStarting) && !sharesMain) {
-        await stopRtt();
-        setRunning(false);
-      }
-
       await disconnectRtt();
       setRttConnected(false);
       addLog("info", "RTT 已断开");
     } catch (error) {
+      store.setError(String(error));
       addLog("error", `RTT 断开失败: ${error}`);
+    } finally {
+      setRttConnecting(false);
     }
   };
 
   // 启动 RTT
   const handleStart = async () => {
     const store = useRttStore.getState();
-    if (store.isStarting || store.isRunning) return;
-    const built = buildRttStartOptions(store.startSettings, coreCount);
+    if (store.isStarting || store.isRunning || store.rttConnecting) return;
+    let built = buildRttStartOptions(store.startSettings, coreCount);
+    if (!("error" in built) && !store.rttConnected && !mainConnected) {
+      const target = await handleRttConnect();
+      if (!target) return;
+      built = buildRttStartOptions(store.startSettings, target.core_count ?? 1);
+    }
     if ("error" in built) {
       addLog("error", `启动 RTT 失败: ${built.error}`);
       store.setError(built.error);
       return;
     }
 
+    const attempt = ++startAttempt;
+    const isCurrent = () => attempt === startAttempt && useRttStore.getState().isStarting;
     try {
       store.setError(null);
       setStarting(true);
@@ -227,7 +236,7 @@ export function RttToolbar() {
       const config = await startRtt(built.options);
 
       // 扫描期间点了“取消”：后端已不再起轮询线程
-      if (!useRttStore.getState().isStarting) return;
+      if (!isCurrent()) return;
       setStarting(false);
       store.applyConfig(config);
       setRunning(true);
@@ -249,8 +258,15 @@ export function RttToolbar() {
       }
     } catch (error) {
       // 取消启动产生的错误不算失败
-      if (!useRttStore.getState().isStarting) return;
+      if (!isCurrent()) return;
       const message = String(error).replace(/^RTT错误: /, "");
+      if (useRttStore.getState().rttConnected) {
+        void getRttConnectionStatus()
+          .then((status) => {
+            if (attempt === startAttempt && !useRttStore.getState().rttConnecting) setRttConnected(status.connected);
+          })
+          .catch(() => {});
+      }
       addLog("error", `启动 RTT 失败: ${message}`);
       useRttStore.getState().setError(message);
     }
@@ -355,7 +371,13 @@ export function RttToolbar() {
   return (
     <div className="flex flex-wrap items-center gap-2 rounded-[12px] border border-border/60 bg-muted/20 px-2 py-2">
       {!rttConnected ? (
-        <Button size="sm" variant="default" onClick={handleRttConnect} disabled={rttConnecting} className="gap-1">
+        <Button
+          size="sm"
+          variant="outline"
+          onClick={handleRttConnect}
+          disabled={probeBusy || rttConnecting || isStarting || isRunning}
+          className="gap-1"
+        >
           <Link className={rttConnecting ? "h-3.5 w-3.5 animate-pulse" : "h-3.5 w-3.5"} />
           {rttConnecting ? "连接中..." : "连接 RTT"}
         </Button>
@@ -364,10 +386,11 @@ export function RttToolbar() {
           size="sm"
           variant="outline"
           onClick={handleRttDisconnect}
+          disabled={rttConnecting}
           className="gap-1 border-red-500/50 text-red-500 hover:bg-red-500/10 hover:text-red-500"
         >
           <Unlink className="h-3.5 w-3.5" />
-          断开 RTT
+          {rttConnecting ? "断开中..." : "断开 RTT"}
         </Button>
       )}
 
@@ -383,7 +406,7 @@ export function RttToolbar() {
           size="sm"
           onClick={handleStart}
           disabled={!canStart}
-          title={canStart ? undefined : "请先连接 RTT，或在烧录工作台连接设备"}
+          title={canStart ? "自动连接并接收 RTT 数据" : "请先选择探针和目标芯片"}
           className="gap-1 bg-green-600 text-white hover:bg-green-700"
         >
           <Play className="h-3.5 w-3.5" />
@@ -396,7 +419,7 @@ export function RttToolbar() {
         </Button>
       )}
 
-      <RttStartSettingsPanel coreCount={coreCount} disabled={isRunning || isStarting} />
+      <RttStartSettingsPanel coreCount={coreCount} disabled={rttConnecting || isRunning || isStarting} />
 
       <Button
         size="sm"

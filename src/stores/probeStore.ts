@@ -97,11 +97,13 @@ export function buildConnectOptions(probe: ProbeInfo, target: string, settings: 
  * 选定目标芯片：同步芯片选择、搜索框与 probeStore，并加载芯片信息（侧栏选择与打开项目共用）。
  * 芯片信息加载失败时抛出错误，由调用方记录日志。
  */
-export async function selectTargetChip(chipName: string): Promise<void> {
+export async function selectTargetChip(chipName: string, restoring = false): Promise<void> {
+  const info = await getChipInfo(chipName);
   const chip = useChipStore.getState();
+  if (restoring && (chip.selectedChip || chip.searchQuery)) return;
   chip.selectChip(chipName);
   chip.setSearchQuery(chipName);
   chip.setSearchResults([]);
   useProbeStore.getState().setSelectedChipName(chipName);
-  chip.setChipInfo(await getChipInfo(chipName));
+  chip.setChipInfo(info);
 }

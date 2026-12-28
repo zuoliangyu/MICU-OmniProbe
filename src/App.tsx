@@ -8,14 +8,16 @@ import { BleSidebar } from "./components/bluetooth";
 import { UdevPermissionDialog } from "./components/dialogs/UdevPermissionDialog";
 import { useEffect, useCallback, useMemo, useRef, useState, lazy, Suspense, type CSSProperties } from "react";
 import { useLogStore } from "./stores/logStore";
-import { useProbeStore } from "./stores/probeStore";
+import { selectTargetChip, useProbeStore } from "./stores/probeStore";
+import { useChipStore } from "./stores/chipStore";
+import { savedPort, useAiBridgeStore } from "./stores/aiBridgeStore";
 import { useRttStore } from "./stores/rttStore";
 import { useSerialStore } from "./stores/serialStore";
 import { useBluetoothStore } from "./stores/bluetoothStore";
 import { useAppStore } from "./stores/appStore";
 import { useFlashStore } from "./stores/flashStore";
 import { useIdleTimeout } from "./hooks/useUserActivity";
-import { allowImageAsset, disconnect, initPacks } from "./lib/tauri";
+import { allowImageAsset, disconnect, initPacks, startAiBridge } from "./lib/tauri";
 import { applyThemeSchemeToDocument } from "./lib/themeSchemes";
 import { useThemeStore } from "./stores/themeStore";
 import { convertFileSrc } from "@tauri-apps/api/core";
@@ -99,6 +101,15 @@ function MainApp() {
     startedRef.current = true;
     addLog("info", "MICU-OmniProbe 已启动");
     addLog("info", "等待连接调试探针...");
+    const bridge = useAiBridgeStore.getState();
+    if (bridge.autoStart) {
+      void startAiBridge(savedPort())
+        .then((status) => {
+          bridge.setStatus(status);
+          addLog("success", `AI 数据桥接已自动监听 127.0.0.1:${status.port}`);
+        })
+        .catch((error) => addLog("error", `AI 数据桥接自动启动失败: ${error}`));
+    }
 
     // Initialize: load imported Packs
     initPacks()
@@ -109,6 +120,14 @@ function MainApp() {
       })
       .catch((error) => {
         addLog("warn", `加载 Pack 失败: ${error}`);
+      })
+      .then(() => {
+        const { selectedChip, searchQuery, recentChips } = useChipStore.getState();
+        if (!selectedChip && !searchQuery && recentChips[0]) {
+          void selectTargetChip(recentChips[0], true).catch(() =>
+            addLog("warn", `上次连接的芯片 ${recentChips[0]} 不可用，请重新选择`)
+          );
+        }
       });
   }, [addLog]);
 
@@ -423,29 +442,46 @@ function BluetoothChartWorkspaceHost() {
 }
 
 /**
- * 自动断开：只在「开启 + 已连接 + RTT 未运行 + 没有烧录类操作进行中」时挂载空闲计时。
+ * 连接、查找 RTT 控制块和接收数据期间均暂停空闲计时。
  * 烧录、擦除、校验、读取、解锁期间用户可能长时间不操作，不能中途断开；
  * 操作结束后重新挂载，空闲计时从头开始。
  * 独立成组件是为了让计时与活动检测不牵动 MainApp 整棵树重渲染。
  */
 function AutoDisconnectGate() {
-  const enabled = useProbeStore((s) => s.autoDisconnect && s.connected);
+  const enabled = useProbeStore((s) => s.autoDisconnect && s.connected && !s.loading);
   const timeoutMs = useProbeStore((s) => s.autoDisconnectTimeout);
-  const rttRunning = useRttStore((s) => s.isRunning);
+  const rttBusy = useRttStore((s) => s.rttConnecting || s.isStarting || s.isRunning);
   const flashing = useFlashStore((s) => s.flashing);
-  return enabled && !rttRunning && !flashing ? <AutoDisconnectWatcher timeoutMs={timeoutMs} /> : null;
+  return enabled && !rttBusy && !flashing ? <AutoDisconnectWatcher timeoutMs={timeoutMs} /> : null;
 }
 
 function AutoDisconnectWatcher({ timeoutMs }: { timeoutMs: number }) {
   const handleIdle = useCallback(() => {
+    // 定时器可能已进入队列，在真正发送断开命令前再确认一次。
+    const probe = useProbeStore.getState();
+    const rtt = useRttStore.getState();
+    if (
+      !probe.connected ||
+      !probe.autoDisconnect ||
+      probe.loading ||
+      rtt.rttConnecting ||
+      rtt.isStarting ||
+      rtt.isRunning ||
+      useFlashStore.getState().flashing
+    )
+      return;
     const { addLog } = useLogStore.getState();
     void (async () => {
+      probe.setLoading(true);
       try {
         await disconnect();
-        useProbeStore.getState().setConnected(false);
+        probe.setConnected(false);
         addLog("info", `检测到 ${timeoutMs / 1000} 秒无操作，已自动断开连接`);
       } catch (error) {
+        probe.setError(String(error));
         addLog("error", `自动断开失败: ${error}`);
+      } finally {
+        probe.setLoading(false);
       }
     })();
   }, [timeoutMs]);

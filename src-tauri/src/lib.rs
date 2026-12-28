@@ -8,6 +8,7 @@ pub mod error;
 mod jlink;
 pub mod legacy_migration;
 pub mod pack;
+mod probe_log;
 pub mod serial;
 pub mod state;
 pub mod text_encoding;
@@ -36,6 +37,10 @@ pub fn run() {
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_window_state::Builder::default().build())
         .setup(|app| {
+            match app.path().app_log_dir() {
+                Ok(dir) => probe_log::init(dir),
+                Err(e) => log::warn!("获取探针日志目录失败: {e}"),
+            }
             app.manage(AppState::new());
 
             let app_handle = app.handle().clone();

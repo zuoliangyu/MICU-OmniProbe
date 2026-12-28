@@ -85,6 +85,10 @@ macro_rules! api {
         }
 
         impl Api {
+            pub(super) unsafe fn optional<T: Copy>(&self, name: &[u8]) -> Option<T> {
+                self._library.get::<T>(name).ok().map(|symbol| *symbol)
+            }
+
             pub(super) fn load_at(path: &Path) -> Result<Self, String> {
                 let path = path.canonicalize().map_err(|e| format!("{}: {e}", path.display()))?;
                 // 仅按绝对路径加载，从 DLL 自身目录及系统安全目录解析依赖。
@@ -133,6 +137,7 @@ pub fn load() -> Result<Arc<Api>, String> {
         match Api::load_at(&candidate) {
             Ok(api) => {
                 log::info!("使用 SEGGER 运行库: {}", api.path.display());
+                crate::probe_log::probe_log!("SEGGER 运行库 {}", api.path.display());
                 let api = Arc::new(api);
                 *cached = Some(Arc::clone(&api));
                 return Ok(api);

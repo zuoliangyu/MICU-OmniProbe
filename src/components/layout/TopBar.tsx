@@ -63,7 +63,7 @@ export function TopBar({ inspectorOpen, onToggleInspector }: TopBarProps) {
           ? controlPanelSource === "serial"
             ? serialConnected
             : rttConnected || rttRunning
-          : probeConnected;
+          : probeConnected || (mode === "rtt" && rttConnected);
 
   return (
     <header className="ide-topbar surface-shell no-select flex h-full min-w-0 items-center gap-3 rounded-[14px] px-3">

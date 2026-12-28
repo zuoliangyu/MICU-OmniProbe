@@ -8,6 +8,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Input } from "@/components/ui/input";
 import { buildConnectOptions, selectTargetChip, useProbeStore } from "@/stores/probeStore";
 import { useChipStore } from "@/stores/chipStore";
+import { useRttStore } from "@/stores/rttStore";
 import { useLogStore } from "@/stores/logStore";
 import { useAppStore } from "@/stores/appStore";
 import { listProbes, connectTarget, disconnect, searchChips, getConnectionStatus } from "@/lib/tauri";
@@ -19,6 +20,9 @@ export function Sidebar() {
   const probes = useProbeStore((s) => s.probes);
   const selectedProbe = useProbeStore((s) => s.selectedProbe);
   const connected = useProbeStore((s) => s.connected);
+  const rttMode = useAppStore((s) => s.mode === "rtt");
+  const independentRtt = useRttStore((s) => s.rttConnected || s.rttConnecting);
+  const locked = connected || (rttMode && independentRtt);
   const connectionInfo = useProbeStore((s) => s.connectionInfo);
   // 调试工作台用工具栏的「连接」附加调试会话；这里不再重复提供一个语义不同的连接入口
   const debugMode = useAppStore((s) => s.mode === "debug");
@@ -135,17 +139,34 @@ export function Sidebar() {
   };
 
   const handleDisconnect = async () => {
+    if (useProbeStore.getState().loading) return;
+    setLoading(true);
+    setError(null);
+    const rtt = useRttStore.getState();
+    if (!rtt.rttConnected && (rtt.isStarting || rtt.isRunning)) {
+      // 后端 disconnect 先取消共享扫描。独立 RTT 不受主连接断开影响。
+      rtt.setRunning(false);
+      addLog("info", "正在停止共享 RTT 并断开探针…");
+    }
     try {
       await disconnect();
       setConnected(false);
       addLog("info", "已断开连接");
     } catch (error) {
+      setError(String(error));
       addLog("error", `断开连接失败: ${error}`);
+    } finally {
+      setLoading(false);
     }
   };
 
   const handleChipSearch = (query: string) => {
     setSearchQuery(query);
+    if (selectedChip && query !== selectedChip) {
+      useChipStore.getState().selectChip(null);
+      useChipStore.getState().setChipInfo(null);
+      useProbeStore.getState().setSelectedChipName("");
+    }
 
     if (searchTimeoutRef.current) {
       clearTimeout(searchTimeoutRef.current);
@@ -169,7 +190,7 @@ export function Sidebar() {
   // 还没开始搜索（或输入框里就是当前芯片）时，聚焦即列出最近连接成功的芯片
   const showRecentChips =
     chipInputFocused &&
-    !connected &&
+    !locked &&
     recentChips.length > 0 &&
     (searchQuery.trim().length < 2 || searchQuery === selectedChip);
   const chipOptions = showRecentChips ? recentChips : searchResults;
@@ -229,7 +250,7 @@ export function Sidebar() {
                 selectProbe(probe || null);
                 setError(null);
               }}
-              disabled={connected}
+              disabled={locked}
             >
               <SelectTrigger aria-label="调试探针">
                 {selectedProbe ? (
@@ -289,7 +310,7 @@ export function Sidebar() {
                 onChange={(e) => handleChipSearch(e.target.value)}
                 onFocus={() => setChipInputFocused(true)}
                 onBlur={() => setChipInputFocused(false)}
-                disabled={connected}
+                disabled={locked}
               />
               {chipOptions.length > 0 && (
                 <div className="max-h-64 overflow-y-auto rounded-2xl border border-border/70 bg-white/88 shadow-[0_12px_28px_rgba(72,92,140,0.12)] backdrop-blur">
@@ -345,7 +366,7 @@ export function Sidebar() {
                   <Select
                     value={settings.interfaceType}
                     onValueChange={(value: "SWD" | "JTAG") => setSettings({ interfaceType: value })}
-                    disabled={connected}
+                    disabled={locked}
                   >
                     <SelectTrigger>
                       <SelectValue />
@@ -362,7 +383,7 @@ export function Sidebar() {
                   <Select
                     value={String(settings.clockSpeed)}
                     onValueChange={(value) => setSettings({ clockSpeed: parseInt(value) })}
-                    disabled={connected}
+                    disabled={locked}
                   >
                     <SelectTrigger>
                       <SelectValue />
@@ -383,7 +404,7 @@ export function Sidebar() {
                   <Select
                     value={settings.connectMode}
                     onValueChange={(value: "Normal" | "UnderReset") => setSettings({ connectMode: value })}
-                    disabled={connected}
+                    disabled={locked}
                   >
                     <SelectTrigger>
                       <SelectValue />
@@ -473,7 +494,7 @@ export function Sidebar() {
                       </SelectContent>
                     </Select>
                     <p className="text-xs text-muted-foreground mt-1">
-                      无操作超时后自动断开连接（RTT 运行时、烧录/擦除/校验/读取进行中不会断开）
+                      RTT 连接、扫描、接收及烧录、擦除、校验、读取期间暂停自动断开
                     </p>
                   </div>
                 )}
@@ -532,7 +553,9 @@ export function Sidebar() {
 
       {/* 连接按钮固定在底部：展开上方折叠卡片时位置不再跳动（与串口检查器一致） */}
       <div className="inspector-action-bar shrink-0 px-4 pb-4">
-        {debugMode && !connected ? (
+        {rttMode && independentRtt && !connected ? (
+          <p className="text-xs text-muted-foreground">如需更换探针或芯片，请先在工具栏断开 RTT。</p>
+        ) : debugMode && !connected ? (
           <p className="py-2 text-center text-xs text-muted-foreground">
             选择探针和芯片后，点击工具栏「连接」附加调试会话
           </p>

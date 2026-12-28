@@ -1,4 +1,5 @@
 use crate::error::{AppError, AppResult};
+use crate::probe_log::probe_log;
 use crate::state::{AppState, RttState};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use probe_rs::config::MemoryRegion;
@@ -8,7 +9,47 @@ use serde::{Deserialize, Serialize};
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
+
+// 地址只是提示，读取前必须重新验证。文件名只用探针、目标、核心的散列。
+#[derive(Clone, Default)]
+struct AddressCache(Option<std::path::PathBuf>);
+
+impl AddressCache {
+    fn new(app: &AppHandle, info: &crate::state::ConnectionInfo, core: usize) -> Self {
+        use std::hash::{Hash, Hasher};
+        let mut key = std::collections::hash_map::DefaultHasher::new();
+        (
+            info.probe_serial.as_ref().unwrap_or(&info.probe_name),
+            &info.target_name,
+            core,
+        )
+            .hash(&mut key);
+        Self(
+            app.path()
+                .app_cache_dir()
+                .ok()
+                .map(|dir| dir.join(format!("rtt-{:016x}.addr", key.finish()))),
+        )
+    }
+    fn load(&self) -> Option<u64> {
+        std::fs::read_to_string(self.0.as_ref()?).ok()?.parse().ok()
+    }
+    fn save(&self, address: Option<u64>) {
+        if let (Some(path), Some(address)) = (&self.0, address) {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(path, address.to_string());
+        }
+    }
+}
+
+enum Engine {
+    Probe(Option<Rtt>),
+    #[cfg(windows)]
+    Native(crate::jlink::rtt::Stream),
+}
 
 /// RTT 通道信息
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -205,6 +246,37 @@ pub fn export_rtt_sources(dir: String, overwrite: bool) -> AppResult<RttSourcesE
     })
 }
 
+const SCAN_TIMEOUT: Duration = Duration::from_secs(30);
+
+// 阻塞调用无法强制中断。超时或取消只使这一代失效，迟到的结果不能启动轮询。
+async fn wait_scan<T>(
+    mut task: tokio::task::JoinHandle<AppResult<T>>,
+    state: &RttState,
+    generation: u64,
+    timeout: Duration,
+) -> AppResult<T> {
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            result = &mut task => {
+                if !state.run.is_current(generation) { return Err(AppError::RttError("RTT 启动已取消".into())); }
+                return result.map_err(|e| AppError::RttError(format!("RTT 附加任务异常: {e}")))?;
+            }
+            _ = &mut deadline => {
+                state.run.finish(generation);
+                return Err(AppError::RttError(format!(
+                    "查找 RTT 控制块超时（{} 秒），已取消扫描。底层调用可能仍占用探针，请稍后断开，或改用 ELF / 指定地址。详见 probe.log。",
+                    timeout.as_secs()
+                )));
+            }
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                if !state.run.is_current(generation) { return Err(AppError::RttError("RTT 启动已取消".into())); }
+            }
+        }
+    }
+}
+
 /// 启动 RTT 并开始持续轮询
 #[tauri::command]
 pub async fn start_rtt(
@@ -218,6 +290,7 @@ pub async fn start_rtt(
         .run
         .try_start()
         .ok_or_else(|| AppError::RttError("RTT 已在运行或正在启动".to_string()))?;
+    let started = Instant::now();
 
     let prepared = (|| -> AppResult<_> {
         let spec = ScanSpec::from_options(&options)?;
@@ -236,10 +309,10 @@ pub async fn start_rtt(
     };
 
     // 优先用独立 RTT 连接；没有时借用烧录连接，同一探针无需打开两次，烧录时也不用断开
-    let (session_slot, source) = if state.rtt_connection_info.lock().is_some() {
-        (Arc::clone(&state.rtt_session), "rtt")
-    } else if state.connection_info.lock().is_some() {
-        (Arc::clone(&state.session), "main")
+    let (session_slot, source, info) = if let Some(info) = state.rtt_connection_info.lock().clone() {
+        (Arc::clone(&state.rtt_session), "rtt", info)
+    } else if let Some(info) = state.connection_info.lock().clone() {
+        (Arc::clone(&state.session), "main", info)
     } else {
         state.rtt_state.run.finish(generation);
         return Err(AppError::RttError(
@@ -251,18 +324,83 @@ pub async fn start_rtt(
         .shares_main
         .store(source == "main", std::sync::atomic::Ordering::SeqCst);
 
+    probe_log!(
+        "RTT #{generation} 开始查找 来源={source} 探针={} 芯片={} 核心={core_index} 模式={} 上限={}s",
+        info.probe_serial.as_deref().unwrap_or(&info.probe_name),
+        info.target_name,
+        spec.described,
+        SCAN_TIMEOUT.as_secs()
+    );
     log::info!("开始附加 RTT: {}，核心 {}，连接 {}", spec.described, core_index, source);
     let session_arc = Arc::clone(&session_slot);
     let attach_spec = spec.clone();
     let rescan_epoch = state.rtt_state.rescan_epoch();
-    let attached = tokio::task::spawn_blocking(move || attach_rtt(&session_arc, core_index, &attach_spec, source))
-        .await
-        .map_err(|e| AppError::RttError(format!("RTT 附加任务异常: {}", e)))
-        .and_then(|r| r);
+    let cache = if matches!(spec.region, ScanRegion::Ram) {
+        AddressCache::new(&app_handle, &info, core_index)
+    } else {
+        AddressCache::default()
+    };
+    let hints = cache.clone();
+    let run = state.rtt_state.clone();
+    #[cfg(windows)]
+    let native = state.native_rtt.clone();
+    #[cfg(windows)]
+    let connection = state.rtt_connection_info.clone();
+    let task = tokio::task::spawn_blocking(move || {
+        let _guard = run.scanning.try_lock().ok_or_else(|| {
+            AppError::RttError("上一次扫描尚未退出，探针仍被占用，请稍后重试。详见 probe.log。".into())
+        })?;
+        let current = || run.run.is_current(generation);
+        if !current() {
+            return Err(AppError::RttError("RTT 启动已取消".into()));
+        }
+        let cached = hints.load();
+        if let Some(addr) = cached {
+            probe_log!("RTT #{generation} 校验缓存 0x{addr:08X}");
+        }
+        #[cfg(windows)]
+        if source == "rtt" {
+            let mut guard = native
+                .try_lock_for(Duration::from_secs(2))
+                .ok_or_else(|| AppError::RttError("J-Link 仍被占用，请稍后重试。详见 probe.log。".into()))?;
+            if !current() {
+                return Err(AppError::RttError("RTT 启动已取消".into()));
+            }
+            if let Some(device) = guard.as_mut() {
+                if !halt_on_read && core_index == 0 && matches!(attach_spec.region, ScanRegion::Ram) {
+                    match device.start(generation, cached, current) {
+                        Ok(config) => {
+                            return Ok((
+                                config,
+                                Engine::Native(crate::jlink::rtt::Stream::new(native.clone(), generation)),
+                            ))
+                        }
+                        Err(e) => probe_log!("RTT #{generation} {e}，准备回退到 probe-rs"),
+                    }
+                }
+                if !current() {
+                    return Err(AppError::RttError("RTT 启动已取消".into()));
+                }
+                let options = device.options.clone();
+                *guard = None; // 先 Close 并释放 DLL 独占租约，再用 probe-rs 打开。
+                *connection.lock() = None;
+                let opened = super::probe::open_session(&options)?;
+                *session_arc.lock() = Some(opened.session);
+                *connection.lock() = Some(opened.connection_info);
+            }
+        }
+        if !current() {
+            return Err(AppError::RttError("RTT 启动已取消".into()));
+        }
+        let (config, rtt) = attach_rtt(&session_arc, core_index, &attach_spec, source, cached, current)?;
+        Ok((config, Engine::Probe(Some(rtt))))
+    });
+    let attached = wait_scan(task, &state.rtt_state, generation, SCAN_TIMEOUT).await;
     let (config, initial_rtt) = match attached {
         Ok(attached) => attached,
         Err(e) => {
             state.rtt_state.run.finish(generation);
+            probe_log!("RTT #{generation} 查找结束 {:?} {e}", started.elapsed());
             return Err(e);
         }
     };
@@ -274,6 +412,13 @@ pub async fn start_rtt(
         return Err(AppError::RttError("RTT 启动已取消".to_string()));
     }
 
+    cache.save(config.control_block_address);
+    probe_log!(
+        "RTT #{generation} 附加成功 {:?} {} 地址={:X?}",
+        started.elapsed(),
+        config.located_by,
+        config.control_block_address
+    );
     log::info!(
         "RTT 配置: 轮询间隔={}ms, 暂停读取={}, 失联超时={:?}",
         poll_interval,
@@ -282,6 +427,7 @@ pub async fn start_rtt(
     );
     // 每次轮询都是同步 USB 往返，用独立线程轮询，避免占住 tokio worker
     let poller = Poller {
+        cache,
         rtt_state: Arc::clone(&state.rtt_state),
         session: session_slot,
         session_source: source,
@@ -364,8 +510,16 @@ fn attach_rtt(
     core_index: usize,
     spec: &ScanSpec,
     source: &str,
+    cached: Option<u64>,
+    current: impl Fn() -> bool,
 ) -> AppResult<(RttConfig, Rtt)> {
-    let mut guard = session.lock();
+    probe_log!("RTT probe-rs 等待 {source} 会话");
+    let mut guard = session
+        .try_lock_for(Duration::from_secs(2))
+        .ok_or_else(|| AppError::RttError("探针仍被占用，请等待当前操作结束后重试。".into()))?;
+    if !current() {
+        return Err(AppError::RttError("RTT 启动已取消".into()));
+    }
     let session = guard
         .as_mut()
         .ok_or(AppError::RttError("设备连接已断开，请重新连接".to_string()))?;
@@ -380,7 +534,21 @@ fn attach_rtt(
         .map_err(|e| AppError::RttError(e.to_string()))?;
 
     let attach_start = Instant::now();
-    let mut rtt = locate_rtt(&mut core, &spec.region, None).map_err(|e| {
+    if let Some(addr) = cached {
+        let in_ram = core
+            .memory_regions()
+            .filter_map(MemoryRegion::as_ram_region)
+            .any(|r| !r.is_alias && r.range.contains(&addr) && r.range.end - addr >= 24);
+        if in_ram && addr % 4 == 0 {
+            if let Ok(mut rtt) = Rtt::attach_at(&mut core, addr) {
+                return Ok((channel_info(&mut rtt, "缓存地址".into(), source), rtt));
+            }
+        }
+    }
+    if !current() {
+        return Err(AppError::RttError("RTT 启动已取消".into()));
+    }
+    let mut rtt = locate_with_cancel(&mut core, &spec.region, None, current).map_err(|e| {
         log::error!("RTT 附加失败 (耗时 {:?}): {}", attach_start.elapsed(), e);
         AppError::RttError(describe_attach_error(&e, spec))
     })?;
@@ -410,6 +578,7 @@ struct PollOutcome {
 }
 
 struct Poller {
+    cache: AddressCache,
     rtt_state: Arc<RttState>,
     session: SharedSession,
     session_source: &'static str,
@@ -437,7 +606,7 @@ impl Poller {
         );
     }
 
-    fn run(mut self, initial_rtt: Rtt, mut rescan_epoch: u64) {
+    fn run(mut self, mut engine: Engine, mut rescan_epoch: u64) {
         if !self.rtt_state.run.is_current(self.generation) {
             self.rtt_state.clear_down(self.generation);
             return;
@@ -453,7 +622,6 @@ impl Poller {
         let mut next_tick = Instant::now();
         let mut buffer = vec![0u8; 16 * 1024];
         // 控制块位置在一次运行内通常不变：缓存 Rtt 对象，只在读失败或烧录后重新附加
-        let mut rtt = Some(initial_rtt);
         // 第一次失败的时间；按时长而不是次数判断失联，目标复位、长时间启动都能等到
         let mut failing_since: Option<Instant> = None;
         let mut last_warn = Instant::now();
@@ -483,7 +651,12 @@ impl Poller {
             let epoch = self.rtt_state.rescan_epoch();
             if epoch != rescan_epoch {
                 rescan_epoch = epoch;
-                if rtt.take().is_some() {
+                let rescan = match &mut engine {
+                    Engine::Probe(rtt) => rtt.take().is_some(),
+                    #[cfg(windows)]
+                    Engine::Native(_) => false,
+                };
+                if rescan {
                     log::info!("目标固件可能已更新，重新查找 RTT 控制块");
                     self.emit_status(true, None, Some("recovering"), None);
                 }
@@ -494,16 +667,28 @@ impl Poller {
                 && last_activity.elapsed() >= SWITCH_CHECK_IDLE
                 && Instant::now() >= next_switch_check;
             let poll_started = Instant::now();
-            let polled = self.poll_once(&mut rtt, &mut buffer, check_switch);
+            let polled = match &mut engine {
+                Engine::Probe(rtt) => self.poll_once(rtt, &mut buffer, check_switch),
+                #[cfg(windows)]
+                Engine::Native(stream) => self.poll_native(stream, &mut buffer, check_switch),
+            };
             if !self.rtt_state.run.is_current(self.generation) {
                 break None;
             }
             if check_switch {
                 // 整片扫描的耗时随 RAM 大小和探针速度变化，按耗时拉开间隔，避免把探针占满
-                next_switch_check = Instant::now() + SWITCH_CHECK_IDLE.max(poll_started.elapsed() * 10);
+                let delay = match &engine {
+                    Engine::Probe(_) => SWITCH_CHECK_IDLE.max(poll_started.elapsed() * 10),
+                    #[cfg(windows)]
+                    Engine::Native(_) => Duration::from_millis(40).max(poll_started.elapsed()),
+                };
+                next_switch_check = Instant::now() + delay;
             }
             match polled {
                 Ok(outcome) => {
+                    if let Some(config) = &outcome.reattached {
+                        self.cache.save(config.control_block_address);
+                    }
                     if !outcome.chunks.is_empty() || outcome.reattached.is_some() {
                         last_activity = Instant::now();
                     }
@@ -524,6 +709,7 @@ impl Poller {
                 Err(PollError::Fatal(msg)) => break Some(msg),
                 Err(PollError::Transient(msg)) => {
                     let since = *failing_since.get_or_insert_with(|| {
+                        probe_log!("RTT #{} 开始恢复 {msg}", self.generation);
                         self.emit_status(true, None, Some("recovering"), None);
                         Instant::now()
                     });
@@ -546,12 +732,78 @@ impl Poller {
         };
 
         self.rtt_state.clear_down(self.generation);
+        probe_log!("RTT #{} 轮询退出 错误={error:?}", self.generation);
         // 结束事件只发一次，错误原因不会被随后的空状态覆盖；
         // 已被新一轮启动取代时不发，避免把新一轮误报为已停止。
         if self.rtt_state.run.finish(self.generation) || !self.rtt_state.is_running() {
             self.emit_status(false, error, None, None);
         }
         log::info!("RTT 轮询任务已完全结束");
+    }
+
+    #[cfg(windows)]
+    fn poll_native(
+        &mut self,
+        stream: &crate::jlink::rtt::Stream,
+        buffer: &mut [u8],
+        check_switch: bool,
+    ) -> Result<PollOutcome, PollError> {
+        let mut guard = stream.slot.lock();
+        let current = || self.rtt_state.run.is_current(self.generation);
+        if !current() {
+            return Err(PollError::Busy);
+        }
+        let device = guard.as_mut().ok_or_else(|| PollError::Fatal("J-Link 已断开".into()))?;
+        let mut outcome = PollOutcome::default();
+        if let Some(config) = &device.config {
+            for channel in &config.up_channels {
+                match device.read(channel.index, buffer) {
+                    Ok(0) => {}
+                    Ok(count) => outcome.chunks.push(RttDataChunk {
+                        channel: channel.index,
+                        data: BASE64.encode(&buffer[..count]),
+                    }),
+                    Err(error) => {
+                        device.stop();
+                        return Err(PollError::Transient(error));
+                    }
+                }
+            }
+        }
+        let mut hint = None;
+        if device.config.is_some() {
+            if self.control_block == 0 && !check_switch && device.discovering() {
+                if let Some(candidate) = device.next_candidate(false) {
+                    self.control_block = candidate;
+                    self.cache.save(Some(candidate));
+                }
+            }
+            if check_switch && outcome.chunks.is_empty() {
+                let address = device
+                    .config
+                    .as_ref()
+                    .and_then(|cfg| cfg.control_block_address)
+                    .or((self.control_block != 0).then_some(self.control_block));
+                hint = device.next_candidate(true);
+                if hint.is_some() || address.is_some_and(|addr| !device.valid(addr)) {
+                    device.stop();
+                }
+            }
+        }
+        if device.config.is_none() {
+            let config = device
+                .start(self.generation, hint, current)
+                .map_err(PollError::Transient)?;
+            self.control_block = config.control_block_address.unwrap_or_default();
+            self.rtt_state
+                .configure_down(self.generation, config.down_channels.iter().map(|c| c.index).collect());
+            outcome.reattached = Some(config);
+        }
+        flush_down(&self.rtt_state, self.generation, |index, data| {
+            device.write(index, data)
+        })
+        .map_err(PollError::Transient)?;
+        Ok(outcome)
     }
 
     /// 执行一次 RTT 轮询：必要时重新附加，读取所有上行通道，再写出排队的下行数据。
@@ -685,8 +937,10 @@ impl Poller {
                 self.control_block
             )));
         };
-        locate_rtt(core, &region, Some(self.control_block))
-            .map_err(|e| PollError::Transient(describe_attach_error(&e, &self.spec)))
+        locate_with_cancel(core, &region, Some(self.control_block), || {
+            self.rtt_state.run.is_current(self.generation)
+        })
+        .map_err(|e| PollError::Transient(describe_attach_error(&e, &self.spec)))
     }
 
     /// 长时间没有数据时检查控制块是否已换人。Bootloader 跳转 App（或复位回 Bootloader）后，
@@ -704,17 +958,26 @@ impl Poller {
         if matches!(self.spec.region, ScanRegion::Exact(_)) {
             return SwitchCheck::Keep;
         }
-        let Ok(addrs) = find_control_blocks(core, &self.spec.region) else {
-            return SwitchCheck::Keep;
-        };
-        for addr in addrs.into_iter().filter(|addr| *addr != current.ptr()) {
-            if let Ok(mut rtt) = Rtt::attach_at(core, addr) {
-                if has_pending_data(core, &mut rtt) {
-                    return SwitchCheck::To(rtt);
+        let mut result = SwitchCheck::Keep;
+        let _ = scan_blocks(
+            core,
+            &self.spec.region,
+            false,
+            || self.rtt_state.run.is_current(self.generation),
+            |core, addr| {
+                if addr == current.ptr() {
+                    return false;
                 }
-            }
-        }
-        SwitchCheck::Keep
+                if let Ok(mut rtt) = Rtt::attach_at(core, addr) {
+                    if has_pending_data(core, &mut rtt) {
+                        result = SwitchCheck::To(rtt);
+                        return true;
+                    }
+                }
+                false
+            },
+        );
+        result
     }
 }
 
@@ -732,17 +995,26 @@ const SWITCH_CHECK_IDLE: Duration = Duration::from_secs(1);
 
 /// 在内存里找出全部控制块的偏移。probe-rs 的扫描每段内存只取第一个，
 /// Bootloader 和 App 各有一个控制块时会一直附加到地址较低、可能早已停用的那个。
-fn control_block_offsets(mem: &[u8]) -> impl Iterator<Item = usize> + '_ {
+pub(crate) fn control_block_offsets(mem: &[u8]) -> impl Iterator<Item = usize> + '_ {
     mem.windows(Rtt::RTT_ID.len())
         .enumerate()
         .filter(|(_, window)| *window == Rtt::RTT_ID)
         .map(|(offset, _)| offset)
 }
 
-/// 在扫描区域内找出全部控制块地址
-fn find_control_blocks(core: &mut Core, region: &ScanRegion) -> Result<Vec<u64>, RttLibError> {
+/// 分段读取，命中有数据的控制块就停止。多读 16 字节覆盖跨块标识。
+fn scan_blocks(
+    core: &mut Core,
+    region: &ScanRegion,
+    trace: bool,
+    current: impl Fn() -> bool,
+    mut visit: impl FnMut(&mut Core, u64) -> bool,
+) -> Result<(), RttLibError> {
     let ranges: Vec<Range<u64>> = match region {
-        ScanRegion::Exact(addr) => return Ok(vec![*addr]),
+        ScanRegion::Exact(addr) => {
+            visit(core, *addr);
+            return Ok(());
+        }
         ScanRegion::Ram => core
             .memory_regions()
             .filter_map(MemoryRegion::as_ram_region)
@@ -754,24 +1026,45 @@ fn find_control_blocks(core: &mut Core, region: &ScanRegion) -> Result<Vec<u64>,
     if ranges.is_empty() {
         return Err(RttLibError::NoControlBlockLocation);
     }
-    let mut found = Vec::new();
+    let mut found = false;
     let mut read_error = None;
+    const STEP: usize = 16 * 1024;
+    let mut mem = vec![0u8; STEP + Rtt::RTT_ID.len()];
     for range in ranges {
-        let Ok(len) = usize::try_from(range.end.saturating_sub(range.start)) else {
-            continue;
-        };
-        let mut mem = vec![0u8; len];
-        // 与 probe-rs 一致：某段 RAM 读不到（例如低功耗下关闭）时跳过，继续扫其余段
-        if let Err(e) = core.read(range.start, &mut mem) {
-            read_error = Some(e);
-            continue;
+        for base in (range.start..range.end).step_by(STEP) {
+            if !current() {
+                return Err(RttLibError::ControlBlockNotFound);
+            }
+            let len = (range.end - base).min(mem.len() as u64) as usize;
+            if trace {
+                probe_log!("probe-rs 读取 RAM 0x{base:08X} 长度={len}");
+            }
+            let started = Instant::now();
+            if let Err(e) = core.read(base, &mut mem[..len]) {
+                if trace {
+                    probe_log!("RAM 读取失败 0x{base:08X} {:?} {e}", started.elapsed());
+                }
+                read_error = Some(e);
+                break;
+            }
+            if trace {
+                probe_log!("RAM 读取完成 0x{base:08X} {:?}", started.elapsed());
+            }
+            if !current() {
+                return Err(RttLibError::ControlBlockNotFound);
+            }
+            for offset in control_block_offsets(&mem[..len]).take_while(|offset| *offset < STEP) {
+                found = true;
+                if visit(core, base + offset as u64) {
+                    return Ok(());
+                }
+            }
         }
-        found.extend(control_block_offsets(&mem).map(|offset| range.start + offset as u64));
     }
-    match (found.is_empty(), read_error) {
+    match (!found, read_error) {
         (true, Some(e)) => Err(RttLibError::Probe(e)),
         (true, None) => Err(RttLibError::ControlBlockNotFound),
-        _ => Ok(found),
+        _ => Ok(()),
     }
 }
 
@@ -785,18 +1078,26 @@ fn has_pending_data(core: &mut Core, rtt: &mut Rtt) -> bool {
 
 /// 查找并附加控制块。多个控制块并存时选固件正在使用的那个：
 /// 优先有待读数据的，其次是 prefer（上次附加的地址），最后取第一个。
-fn locate_rtt(core: &mut Core, region: &ScanRegion, prefer: Option<u64>) -> Result<Rtt, RttLibError> {
-    let addrs = find_control_blocks(core, region)?;
-    if let [addr] = addrs[..] {
-        return Rtt::attach_at(core, addr);
+fn locate_with_cancel(
+    core: &mut Core,
+    region: &ScanRegion,
+    prefer: Option<u64>,
+    current: impl Fn() -> bool,
+) -> Result<Rtt, RttLibError> {
+    if let ScanRegion::Exact(addr) = region {
+        return Rtt::attach_at(core, *addr);
     }
     let mut fallback: Option<Rtt> = None;
     let mut last_error = None;
-    for addr in addrs {
+    scan_blocks(core, region, prefer.is_none(), current, |core, addr| {
+        if prefer.is_none() {
+            probe_log!("校验 RTT 控制块 0x{addr:08X}");
+        }
         match Rtt::attach_at(core, addr) {
             Ok(mut rtt) => {
                 if has_pending_data(core, &mut rtt) {
-                    return Ok(rtt);
+                    fallback = Some(rtt);
+                    return true;
                 }
                 if fallback.is_none() || prefer == Some(addr) {
                     fallback = Some(rtt);
@@ -804,7 +1105,8 @@ fn locate_rtt(core: &mut Core, region: &ScanRegion, prefer: Option<u64>) -> Resu
             }
             Err(e) => last_error = Some(e),
         }
-    }
+        false
+    })?;
     fallback.ok_or(last_error.unwrap_or(RttLibError::ControlBlockNotFound))
 }
 
@@ -837,18 +1139,30 @@ fn transfer(
         }
     }
 
+    match flush_down(rtt_state, generation, |channel, data| {
+        let Some(ch) = rtt.down_channels().iter_mut().find(|c| c.number() == channel) else {
+            log::warn!("下行通道 {} 不存在，丢弃 {} 字节", channel, data.len());
+            return Ok(data.len());
+        };
+        ch.write(core, data).map_err(|e| e.to_string())
+    }) {
+        Ok(()) => Ok(chunks),
+        Err(e) => Err((chunks, e)),
+    }
+}
+
+fn flush_down(
+    rtt_state: &RttState,
+    generation: u64,
+    mut write: impl FnMut(usize, &[u8]) -> Result<usize, String>,
+) -> Result<(), String> {
     // 下行：一次只处理队首；目标缓冲区放不下时留下剩余部分，下一轮继续
     let mut down = rtt_state.down.lock();
     if down.generation != generation || !rtt_state.run.is_current(generation) {
-        return Ok(chunks);
+        return Ok(());
     }
     while let Some((channel, data)) = down.pending.front_mut() {
-        let Some(ch) = rtt.down_channels().iter_mut().find(|c| c.number() == *channel) else {
-            log::warn!("下行通道 {} 不存在，丢弃 {} 字节", channel, data.len());
-            down.pending.pop_front();
-            continue;
-        };
-        match ch.write(core, data) {
+        match write(*channel, data) {
             Ok(written) if written >= data.len() => {
                 down.pending.pop_front();
             }
@@ -856,10 +1170,10 @@ fn transfer(
                 data.drain(..written);
                 break;
             }
-            Err(e) => return Err((chunks, format!("写入 RTT 下行通道 {channel} 失败: {e}"))),
+            Err(e) => return Err(format!("写入 RTT 下行通道 {channel} 失败: {e}")),
         }
     }
-    Ok(chunks)
+    Ok(())
 }
 
 fn unix_millis() -> u64 {
@@ -934,6 +1248,7 @@ pub async fn stop_rtt(state: State<'_, AppState>) -> AppResult<()> {
     // 启动中（扫描控制块期间）也会被取消：启动流程扫描结束后检查代次，不再起轮询线程
     if state.rtt_state.is_running() {
         state.rtt_state.run.stop();
+        probe_log!("RTT 收到取消或停止请求 扫描中={}", state.rtt_state.scanning.is_locked());
         log::info!("RTT 停止请求已发送");
     }
     Ok(())
@@ -955,6 +1270,59 @@ mod tests {
             core_index: None,
             recover_timeout_ms: None,
         }
+    }
+
+    #[test]
+    fn scan_timeout_and_cancellation_cannot_retire_a_new_run() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let state = RttState::default();
+                let first = state.run.try_start().unwrap();
+                let task = tokio::spawn(std::future::pending::<AppResult<()>>());
+                let error = wait_scan(task, &state, first, Duration::from_millis(10))
+                    .await
+                    .unwrap_err();
+                assert!(error.to_string().contains("超时"));
+                assert!(!state.run.is_running());
+                let second = state.run.try_start().unwrap();
+                state.run.stop();
+                let third = state.run.try_start().unwrap();
+                let late = tokio::spawn(async { Ok(()) });
+                let error = wait_scan(late, &state, second, SCAN_TIMEOUT).await.unwrap_err();
+                assert!(error.to_string().contains("取消"));
+                assert!(state.run.is_current(third));
+            });
+    }
+
+    #[test]
+    fn address_cache_reuses_valid_numbers_and_ignores_damage() {
+        let path = std::env::temp_dir().join(format!("micu-rtt-{}.addr", uuid::Uuid::new_v4()));
+        let cache = AddressCache(Some(path.clone()));
+        assert_eq!(cache.load(), None);
+        cache.save(Some(0x2400_0040));
+        assert_eq!(cache.load(), Some(0x2400_0040));
+        std::fs::write(&path, "invalid").unwrap();
+        assert_eq!(cache.load(), None);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn partial_down_write_preserves_remainder() {
+        let state = RttState::default();
+        let run = state.run.start();
+        assert!(state.configure_down(run, vec![1]));
+        queue_down(&state, 1, vec![1, 2, 3]).unwrap();
+        flush_down(&state, run, |_, _| Ok(2)).unwrap();
+        flush_down(&state, run, |channel, bytes| {
+            assert_eq!(channel, 1);
+            assert_eq!(bytes, &[3]);
+            Ok(1)
+        })
+        .unwrap();
+        assert_eq!(state.down.lock().pending_bytes(), 0);
     }
 
     #[test]

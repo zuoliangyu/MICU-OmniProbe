@@ -125,8 +125,8 @@ export function RttIntegrationGuideDialog({ trigger, open, onOpenChange }: RttIn
             <Step number={3} title="烧录后在 MICU-OmniProbe 里接收">
               <ol className="list-decimal space-y-1 pl-5 text-xs leading-6 text-muted-foreground">
                 <li>编译并烧录固件，让目标正常运行（不要停在断点或复位状态）。</li>
-                <li>在右侧配置检查器选择探针和芯片，点「连接 RTT」；已在烧录工作台连接时可跳过这一步。</li>
-                <li>点工具栏「启动」，文本区开始显示输出。</li>
+                <li>确认右侧的探针和目标芯片。软件会自动恢复上次成功连接的芯片。</li>
+                <li>点工具栏「启动」自动连接并接收数据。已连接时会复用现有连接。</li>
                 <li>
                   RAM 较大或扫描慢时，点「启动」右侧的查找方式按钮（默认显示「自动扫描 RAM」），改成「ELF
                   符号」并选择固件的 ELF / AXF 文件，可以立即定位，重新烧录后也会自动按新固件查找。

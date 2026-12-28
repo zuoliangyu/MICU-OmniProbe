@@ -1,6 +1,7 @@
 use crate::commands::config::TARGET_REGISTRY;
 use crate::commands::{blocking, SharedSession};
 use crate::error::{AppError, AppResult};
+use crate::probe_log::probe_log;
 use crate::state::{AppState, ConnectMode, ConnectionInfo, InterfaceType};
 use probe_rs::{
     architecture::arm::dp::{DpAddress, DpRegisterAddress},
@@ -10,6 +11,7 @@ use probe_rs::{
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tauri::State;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -423,7 +425,7 @@ pub(crate) fn open_session_with_permissions(
     let target_idcode = read_dp_idcode(&mut session);
     log::info!("芯片ID: {:08X?}，调试端口ID: {:08X?}", chip_id, target_idcode);
 
-    let target_info = build_target_info(&session, chip_id);
+    let target_info = build_target_info(session.target(), chip_id);
     let connection_info = ConnectionInfo {
         probe_name: probe_info.identifier.clone(),
         probe_serial: probe_info.serial_number.clone(),
@@ -482,8 +484,7 @@ fn open_selected_probe(
     })
 }
 
-fn build_target_info(session: &Session, chip_id: Option<u32>) -> TargetInfo {
-    let target = session.target();
+fn build_target_info(target: &probe_rs::config::Target, chip_id: Option<u32>) -> TargetInfo {
     let memory_regions = target
         .memory_map
         .iter()
@@ -531,24 +532,102 @@ async fn reconnect_slot(
     .await
 }
 
-/// 断开连接槽位：让芯片继续运行（不复位，避免触发 probe-rs 的 bug），再释放 session
+const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// 锁超时后放弃本次请求，不能让排队的旧请求随后关闭刚建立的新连接。
+fn lock_for_release<T>(slot: &parking_lot::Mutex<T>, deadline: Instant) -> AppResult<parking_lot::MutexGuard<'_, T>> {
+    slot.try_lock_until(deadline).ok_or_else(|| {
+        AppError::ProbeError("探针仍被底层操作占用，本次未断开。请稍后重试断开，详见 probe.log。".into())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn busy_disconnect_returns_without_clearing_connection() {
+        let slot: SharedSession = Default::default();
+        let info = Arc::new(parking_lot::Mutex::new(Some(ConnectionInfo {
+            probe_name: "test".into(),
+            probe_serial: None,
+            target_name: "test".into(),
+            core_type: "test".into(),
+            chip_id: None,
+            target_idcode: None,
+        })));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let held = slot.lock();
+        let release = || {
+            release_slot(
+                &slot,
+                &info,
+                "main",
+                #[cfg(windows)]
+                None,
+            )
+        };
+        let result = runtime.block_on(release()).unwrap_err();
+        assert!(result.to_string().contains("占用"));
+        assert!(info.lock().is_some());
+        drop(held);
+        runtime.block_on(release()).unwrap();
+        assert!(info.lock().is_none());
+    }
+}
+
+/// 先取消扫描，再限时等待会话。驱动中的 run/Close 不能被强行中止。
 async fn release_slot(
     slot: &SharedSession,
     info_slot: &Arc<parking_lot::Mutex<Option<ConnectionInfo>>>,
+    source: &'static str,
+    #[cfg(windows)] native: Option<crate::jlink::rtt::Slot>,
 ) -> AppResult<()> {
     let slot = Arc::clone(slot);
     let info_slot = Arc::clone(info_slot);
-    blocking(move || {
-        let previous = slot.lock().take();
-        if let Some(mut session) = previous {
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(2);
+    probe_log!("{source} 请求断开，等待探针会话");
+    let release = blocking(move || {
+        #[cfg(windows)]
+        let mut native_guard = native
+            .as_ref()
+            .map(|slot| lock_for_release(slot, deadline))
+            .transpose()?;
+        let mut session_guard = lock_for_release(&slot, deadline)?;
+        if Instant::now() >= deadline {
+            return Err(AppError::ProbeError("等待探针会话超时，未断开，请重试。".into()));
+        }
+        #[cfg(windows)]
+        if let Some(device) = native_guard.as_mut().and_then(|slot| slot.take()) {
+            probe_log!("{source} 关闭 J-Link 原生会话");
+            drop(device);
+        }
+        if let Some(mut session) = session_guard.take() {
+            probe_log!("{source} 恢复目标运行");
             if let Ok(mut core) = session.core(0) {
                 let _ = core.run();
             }
+            probe_log!("{source} 释放 probe-rs 会话");
         }
         *info_slot.lock() = None;
+        probe_log!("{source} 已断开 {:?}", start.elapsed());
         Ok(())
-    })
-    .await
+    });
+    let result = tokio::time::timeout(DISCONNECT_TIMEOUT, release)
+        .await
+        .unwrap_or_else(|_| {
+            Err(AppError::ProbeError(
+                "断开等待已超时（3 秒）。驱动可能仍在释放探针，请稍后重试断开，详见 probe.log。".into(),
+            ))
+        });
+    if let Err(e) = &result {
+        probe_log!("{source} 断开失败 {:?} {e}", start.elapsed());
+    }
+    result
 }
 
 /// 查询连接状态不能阻塞等 session 锁：烧录期间锁会被持有数分钟，
@@ -565,7 +644,12 @@ fn slot_status(slot: &SharedSession, info_slot: &parking_lot::Mutex<Option<Conne
 #[tauri::command]
 pub async fn connect_target(options: ConnectOptions, state: State<'_, AppState>) -> AppResult<TargetInfo> {
     state.rtt_state.stop_if_sharing_main();
-    let target_info = reconnect_slot(&state.session, &state.connection_info, options).await?;
+    let started = log_connect("main", &options);
+    let target_info = finish_connect(
+        "main",
+        started,
+        reconnect_slot(&state.session, &state.connection_info, options).await,
+    )?;
     log::info!("=== 连接完成 ===");
     Ok(target_info)
 }
@@ -573,7 +657,34 @@ pub async fn connect_target(options: ConnectOptions, state: State<'_, AppState>)
 #[tauri::command]
 pub async fn disconnect(state: State<'_, AppState>) -> AppResult<()> {
     state.rtt_state.stop_if_sharing_main();
-    release_slot(&state.session, &state.connection_info).await
+    release_slot(
+        &state.session,
+        &state.connection_info,
+        "main",
+        #[cfg(windows)]
+        None,
+    )
+    .await
+}
+
+fn log_connect(source: &str, options: &ConnectOptions) -> Instant {
+    probe_log!(
+        "{source} 开始连接 探针={} 芯片={} {:?} {:?}Hz {:?}",
+        options.probe_identifier,
+        options.target,
+        options.interface_type,
+        options.clock_speed,
+        options.connect_mode
+    );
+    Instant::now()
+}
+
+fn finish_connect(source: &str, started: Instant, result: AppResult<TargetInfo>) -> AppResult<TargetInfo> {
+    match &result {
+        Ok(target) => probe_log!("{source} 连接成功 {} {:?}", target.name, started.elapsed()),
+        Err(error) => probe_log!("{source} 连接失败 {:?} {error}", started.elapsed()),
+    }
+    result
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -589,22 +700,95 @@ pub async fn get_connection_status(state: State<'_, AppState>) -> AppResult<Conn
 
 // ==================== RTT 独立连接命令 ====================
 
+#[cfg(windows)]
+fn try_native_rtt(options: &ConnectOptions) -> Option<(crate::jlink::rtt::NativeRtt, TargetInfo, ConnectionInfo)> {
+    if options.interface_type != InterfaceType::Swd || options.connect_mode != ConnectMode::Normal {
+        return None;
+    }
+    let serial = crate::jlink::serial_from_id(&options.probe_identifier)?;
+    let target = TARGET_REGISTRY.lock().get_target_by_name(&options.target).ok()?;
+    if target.cores.len() != 1 || !target.cores[0].core_type.is_cortex_m() {
+        return None;
+    }
+    let device = crate::jlink::rtt::NativeRtt::open(serial, options, &target)
+        .map_err(|error| log::warn!("J-Link 原生 RTT 不可用，尝试 probe-rs: {error}"))
+        .ok()?;
+    let result = build_target_info(&target, None);
+    let info = ConnectionInfo {
+        probe_name: format!("J-Link ({serial})"),
+        probe_serial: Some(serial.to_string()),
+        target_name: options.target.clone(),
+        core_type: result.core_type.clone(),
+        chip_id: None,
+        target_idcode: None,
+    };
+    Some((device, result, info))
+}
+
 #[tauri::command]
-pub async fn connect_rtt(options: ConnectOptions, state: State<'_, AppState>) -> AppResult<TargetInfo> {
+pub async fn connect_rtt(
+    options: ConnectOptions,
+    native: Option<bool>,
+    state: State<'_, AppState>,
+) -> AppResult<TargetInfo> {
     // 换连接前先让正在运行的 RTT 轮询退出
     state.rtt_state.run.stop();
-    reconnect_slot(&state.rtt_session, &state.rtt_connection_info, options).await
+    let started = log_connect("rtt", &options);
+    #[cfg(windows)]
+    let result = {
+        let slot = state.native_rtt.clone();
+        let session = state.rtt_session.clone();
+        let info = state.rtt_connection_info.clone();
+        blocking(move || {
+            let mut guard = slot.lock();
+            *info.lock() = None;
+            *guard = None;
+            *session.lock() = None;
+            if native == Some(true) {
+                if let Some((device, result, connection)) = try_native_rtt(&options) {
+                    *guard = Some(device);
+                    *info.lock() = Some(connection);
+                    return Ok(result);
+                }
+            }
+            let opened = open_session(&options)?;
+            *session.lock() = Some(opened.session);
+            *info.lock() = Some(opened.connection_info);
+            Ok(opened.target_info)
+        })
+        .await
+    };
+    #[cfg(not(windows))]
+    let result = {
+        let _ = native;
+        reconnect_slot(&state.rtt_session, &state.rtt_connection_info, options).await
+    };
+    finish_connect("rtt", started, result)
 }
 
 #[tauri::command]
 pub async fn disconnect_rtt(state: State<'_, AppState>) -> AppResult<()> {
-    state.rtt_state.run.stop();
-    release_slot(&state.rtt_session, &state.rtt_connection_info).await
+    if !state.rtt_state.shares_main.load(std::sync::atomic::Ordering::SeqCst) {
+        state.rtt_state.run.stop();
+        probe_log!("rtt 断开前取消 RTT");
+    }
+    release_slot(
+        &state.rtt_session,
+        &state.rtt_connection_info,
+        "rtt",
+        #[cfg(windows)]
+        Some(state.native_rtt.clone()),
+    )
+    .await
 }
 
 #[tauri::command]
 pub async fn get_rtt_connection_status(state: State<'_, AppState>) -> AppResult<ConnectionStatus> {
-    Ok(slot_status(&state.rtt_session, &state.rtt_connection_info))
+    let info = state.rtt_connection_info.lock().clone();
+    Ok(ConnectionStatus {
+        connected: info.is_some(),
+        info,
+    })
 }
 
 // 诊断命令：列出所有 USB 设备（特别是 CMSIS-DAP 相关的）

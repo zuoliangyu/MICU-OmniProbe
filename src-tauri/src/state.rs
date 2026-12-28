@@ -72,6 +72,8 @@ impl RunGeneration {
 #[derive(Default)]
 pub struct RttState {
     pub run: RunGeneration,
+    /// 超时只结束等待，未返回的 DLL 调用仍独占本次扫描。
+    pub(crate) scanning: Mutex<()>,
     /// 下行通道发送队列：命令线程入队，轮询线程在每轮读取后写入目标
     pub down: Mutex<RttDownQueue>,
     /// 正在进行的烧录/擦除等主连接操作数；非零时轮询线程不访问探针
@@ -129,6 +131,7 @@ impl RttState {
         if self.shares_main.load(Ordering::SeqCst) && self.is_running() {
             log::info!("主连接变更，停止借用该连接的 RTT");
             self.run.stop();
+            crate::probe_log::probe_log!("main 断开或切换前取消共享 RTT");
         }
     }
 
@@ -352,6 +355,8 @@ mod tests {
 // ============================================================================
 
 pub struct AppState {
+    #[cfg(windows)]
+    pub(crate) native_rtt: crate::jlink::rtt::Slot,
     pub session: Arc<Mutex<Option<Session>>>,            // 主连接（用于烧录）
     pub rtt_session: Arc<Mutex<Option<Session>>>,        // RTT 独立连接
     pub debug_session: Arc<Mutex<Option<Session>>>,      // 调试独立连接
@@ -379,6 +384,8 @@ impl AppState {
         Self {
             session: Arc::new(Mutex::new(None)),
             rtt_session: Arc::new(Mutex::new(None)),
+            #[cfg(windows)]
+            native_rtt: Default::default(),
             debug_session: Arc::new(Mutex::new(None)),
             debug_symbols: Arc::new(Mutex::new(None)),
             debug_breakpoints: Arc::new(Mutex::new(Vec::new())),

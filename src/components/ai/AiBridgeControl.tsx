@@ -5,12 +5,11 @@ import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Switch } from "@/components/ui/switch";
 import { useLogStore } from "@/stores/logStore";
-import { useAiBridgeStore } from "@/stores/aiBridgeStore";
+import { PORT_KEY, savedPort, useAiBridgeStore } from "@/stores/aiBridgeStore";
+import { saveNumberToStorage } from "@/lib/storage";
 import { AI_SOURCE_LABELS, type AiSource } from "@/lib/aiBridge";
 import { getAiBridgeStatus, setAiBridgeWriteEnabled, startAiBridge, stopAiBridge } from "@/lib/tauri";
 
-// 沿用最早串口版本的存储键，升级后保留用户设置的端口
-const PORT_KEY = "serial_ai_bridge_port";
 const SKILL_URL = "https://github.com/zuoliangyu/MICU-OmniProbe/tree/main/skills/micu-omniprobe-ai";
 
 const WRITE_TARGET_TEXT: Record<AiSource, { title: string; hint: string }> = {
@@ -18,11 +17,6 @@ const WRITE_TARGET_TEXT: Record<AiSource, { title: string; hint: string }> = {
   rtt: { title: "允许 AI 写 RTT 下行通道", hint: "默认关闭；固件需调用 SEGGER_RTT_Read 读取" },
   ble: { title: "允许 AI 写蓝牙特征值", hint: "默认关闭；写入当前选中的可写特征值" },
 };
-
-function savedPort(): number {
-  const value = Number(localStorage.getItem(PORT_KEY));
-  return Number.isInteger(value) && value >= 1024 ? value : 8765;
-}
 
 interface AiBridgeControlProps {
   source: AiSource;
@@ -32,6 +26,7 @@ interface AiBridgeControlProps {
 
 export function AiBridgeControl({ source, parsingEnabled }: AiBridgeControlProps) {
   const status = useAiBridgeStore((state) => state.status);
+  const autoStart = useAiBridgeStore((state) => state.autoStart);
   const setStatus = useAiBridgeStore((state) => state.setStatus);
   const addLog = useLogStore((state) => state.addLog);
   const [port, setPort] = useState(() => String(savedPort()));
@@ -53,15 +48,21 @@ export function AiBridgeControl({ source, parsingEnabled }: AiBridgeControlProps
     return () => window.clearInterval(timer);
   }, [setStatus, status.running]);
 
-  const handleStart = async () => {
-    const value = Number(port);
+  const savePort = () => {
+    const value = status.running ? status.port : Number(port);
     if (!Number.isInteger(value) || value < 1024 || value > 65535) {
       addLog("error", "AI 数据桥接端口必须在 1024-65535 之间");
       return;
     }
+    saveNumberToStorage(PORT_KEY, value);
+    return value;
+  };
+
+  const handleStart = async () => {
+    const value = savePort();
+    if (!value) return;
     setBusy(true);
     try {
-      localStorage.setItem(PORT_KEY, String(value));
       setStatus(await startAiBridge(value));
       addLog("success", `AI 数据桥接已监听 127.0.0.1:${value}`);
       if (!parsingEnabled) addLog("warn", `${label}未启用数据解析，AI 只能收到文本行，收不到标准样本`);
@@ -127,6 +128,9 @@ export function AiBridgeControl({ source, parsingEnabled }: AiBridgeControlProps
               value={status.running ? status.port : port}
               disabled={status.running}
               onChange={(event) => setPort(event.target.value)}
+              onBlur={() => {
+                if (autoStart) savePort();
+              }}
               className="h-8 flex-1 text-xs"
             />
             {status.running ? (
@@ -142,6 +146,15 @@ export function AiBridgeControl({ source, parsingEnabled }: AiBridgeControlProps
             )}
           </div>
 
+          <label className="flex items-center justify-between gap-2 text-xs font-medium">
+            随软件启动 AI 数据桥接
+            <Switch
+              checked={autoStart}
+              onCheckedChange={(enabled) => {
+                if (!enabled || savePort()) useAiBridgeStore.getState().setAutoStart(enabled);
+              }}
+            />
+          </label>
           <label className="flex items-center justify-between rounded-[18px] border border-border/60 p-3">
             <span>
               <span className="block text-xs font-medium">{writeText.title}</span>

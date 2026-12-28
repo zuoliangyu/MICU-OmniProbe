@@ -7,6 +7,8 @@ import { Button } from "@/components/ui/button";
 import { exportLogs } from "@/lib/exporters";
 import { useSaveTxtContextMenu } from "@/components/ui/save-txt-context-menu";
 import { useShallow } from "zustand/react/shallow";
+import { appLogDir, join } from "@tauri-apps/api/path";
+import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 
 export function LogPanel() {
   const { logs, clearLogs, addLog } = useLogStore(
@@ -26,6 +28,15 @@ export function LogPanel() {
     }
   }, [logs, addLog]);
   const { onContextMenu, contextMenu } = useSaveTxtContextMenu(handleExport);
+  const copyDiagnosticPath = async () => {
+    try {
+      const path = await join(await appLogDir(), "probe.log");
+      await writeText(path);
+      addLog("success", `已复制探针诊断日志路径：${path}`);
+    } catch (error) {
+      addLog("error", `复制探针诊断日志路径失败：${error}`);
+    }
+  };
   const storedHeight = useUiPreferencesStore((state) => state.logPanelHeight);
   const setStoredHeight = useUiPreferencesStore((state) => state.setLogPanelHeight);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -174,6 +185,9 @@ export function LogPanel() {
           {!collapsed && <div className="text-xs text-muted-foreground">显示连接、解析、烧录和运行状态信息</div>}
         </div>
         <div className="flex items-center gap-1">
+          <Button variant="ghost" size="sm" className="h-6 px-2 text-xs" onClick={copyDiagnosticPath}>
+            复制诊断日志路径
+          </Button>
           <Button
             variant="ghost"
             size="icon"

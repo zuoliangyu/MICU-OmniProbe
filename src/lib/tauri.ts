@@ -36,8 +36,8 @@ export async function getConnectionStatus(): Promise<ConnectionStatus> {
 }
 
 // RTT 独立连接命令
-export async function connectRtt(options: ConnectOptions): Promise<TargetInfo> {
-  return await invoke<TargetInfo>("connect_rtt", { options });
+export async function connectRtt(options: ConnectOptions, native = false): Promise<TargetInfo> {
+  return await invoke<TargetInfo>("connect_rtt", { options, native });
 }
 
 export async function disconnectRtt(): Promise<void> {

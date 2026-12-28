@@ -131,7 +131,7 @@ export function RttViewer() {
           {isStarting
             ? "正在查找 RTT 控制块..."
             : !rttConnected && !mainConnected
-              ? "请在右侧配置检查器选择探针和芯片，连接 RTT"
+              ? "确认右侧探针和芯片后，点击「启动」自动连接 RTT"
               : isRunning
                 ? isPaused
                   ? "显示已暂停，点击「继续」查看缓存的数据"

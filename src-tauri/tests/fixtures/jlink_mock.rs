@@ -8,6 +8,80 @@ static CLOSES: AtomicU32 = AtomicU32::new(0);
 static DATA: AtomicU32 = AtomicU32::new(0);
 static RESET: AtomicU32 = AtomicU32::new(1);
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+static RTT: AtomicU32 = AtomicU32::new(0);
+
+#[no_mangle]
+pub unsafe extern "C" fn JLINKARM_DEVICE_GetIndex(name: *const c_char) -> i32 {
+    if std::ffi::CStr::from_ptr(name) == c"STM32H743ZI" {
+        1
+    } else {
+        -1
+    }
+}
+#[no_mangle]
+pub extern "C" fn JLINKARM_ExecCommand(_: *const c_char, _: *mut c_char, _: i32) -> i32 {
+    0
+}
+#[no_mangle]
+pub extern "C" fn JLINKARM_Connect() -> i32 {
+    0
+}
+#[no_mangle]
+pub unsafe extern "C" fn JLINKARM_ReadMem(addr: u32, len: u32, data: *mut u8) -> i32 {
+    let bytes = std::slice::from_raw_parts_mut(data, len as usize);
+    bytes.fill(0);
+    if let Some(offset) = 0x2400_0040u32.checked_sub(addr) {
+        if let Some(block) = bytes.get_mut(offset as usize..offset as usize + 48) {
+            block[..10].copy_from_slice(b"SEGGER RTT");
+            for (pos, value) in [(16, 2u32), (20, 1), (28, 0x2400_0100), (32, 1024)] {
+                block[pos..pos + 4].copy_from_slice(&value.to_le_bytes());
+            }
+        }
+    }
+    len as i32
+}
+#[no_mangle]
+pub unsafe extern "C" fn JLINK_RTTERMINAL_Control(op: i32, arg: *mut u32) -> i32 {
+    match op {
+        0 => {
+            if !arg.is_null() && *arg != 0x2400_0040 {
+                return -2;
+            }
+            RTT.store(1, SeqCst);
+            0
+        }
+        1 => {
+            RTT.store(0, SeqCst);
+            0
+        }
+        _ if RTT.load(SeqCst) == 0 => -2,
+        2 => {
+            *arg.add(2) = u32::from_le_bytes(*b"Log\0");
+            *arg.add(10) = if *arg.add(1) == 0 { 1024 } else { 16 };
+            0
+        }
+        3 => {
+            if *arg == 0 {
+                2
+            } else {
+                1
+            }
+        }
+        _ => -1,
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn JLINK_RTTERMINAL_Read(channel: u32, data: *mut u8, len: u32) -> i32 {
+    if RTT.load(SeqCst) != 1 || len == 0 {
+        return -2;
+    }
+    *data = b'A' + channel as u8;
+    1
+}
+#[no_mangle]
+pub extern "C" fn JLINK_RTTERMINAL_Write(_: u32, _: *const u8, len: u32) -> i32 {
+    len.min(2) as i32
+}
 
 #[no_mangle]
 pub unsafe extern "C" fn JLINKARM_EMU_GetList(_host: u32, info: *mut u8, count: c_int) -> c_int {

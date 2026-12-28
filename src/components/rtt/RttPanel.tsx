@@ -68,8 +68,8 @@ export function RttPanel({ className }: RttPanelProps) {
     : !rttConnected && !mainConnected
       ? {
           icon: Link,
-          title: "先连接设备",
-          description: "在右侧配置检查器选择探针和芯片后点“连接 RTT”；已在烧录工作台连接时可直接启动。",
+          title: "准备启动 RTT",
+          description: "确认右侧的探针和芯片后点“启动”，将自动连接并接收数据。",
         }
       : !isRunning
         ? {
