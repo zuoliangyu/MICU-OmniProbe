@@ -385,7 +385,8 @@ pub(super) fn check_mock(api: Arc<Api>) {
         connect_mode: crate::state::ConnectMode::Normal,
         clock_speed: Some(1_000_000),
     };
-    let mut device = NativeRtt::connect(api, 123, &options, vec![0x2400_0000..0x2408_0000]).unwrap();
+    let ram = std::iter::once(0x2400_0000..0x2408_0000).collect();
+    let mut device = NativeRtt::connect(api, 123, &options, ram).unwrap();
     let config = device.start(1, Some(0x2400_0800), || true).unwrap();
     assert_eq!(config.control_block_address, None);
     assert_eq!(config.up_channels.len(), 2);

@@ -290,66 +290,6 @@ impl SerialState {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::RunGeneration;
-
-    #[test]
-    fn stale_generation_cannot_stop_new_run() {
-        let run = RunGeneration::default();
-        let first = run.start();
-        run.stop();
-        let second = run.start();
-        assert!(!run.is_current(first));
-        assert!(run.is_current(second));
-        assert!(!run.finish(first), "旧循环退出不应影响新一轮");
-        assert!(run.is_running());
-        assert!(run.finish(second));
-        assert!(!run.is_running());
-    }
-
-    #[test]
-    fn try_start_rejects_while_running() {
-        let run = RunGeneration::default();
-        let first = run.try_start().expect("空闲时应能启动");
-        assert!(run.try_start().is_none(), "运行中（含启动中）不能再启动");
-        run.stop();
-        let second = run.try_start().expect("停止后应能再次启动");
-        assert!(second > first);
-        assert!(run.is_current(second));
-    }
-
-    #[test]
-    fn suspend_guard_bumps_rescan_epoch_only_when_requested() {
-        let state = std::sync::Arc::new(super::RttState::default());
-        let epoch = state.rescan_epoch();
-        {
-            let _read = state.suspend(false);
-            assert!(state.is_suspended());
-        }
-        assert!(!state.is_suspended());
-        assert_eq!(state.rescan_epoch(), epoch);
-        {
-            let _a = state.suspend(true);
-            let _b = state.suspend(false);
-            drop(_a);
-            assert!(state.is_suspended(), "嵌套挂起时最后一个守卫释放前仍应挂起");
-        }
-        assert!(!state.is_suspended());
-        assert_eq!(state.rescan_epoch(), epoch + 1);
-    }
-
-    #[test]
-    fn restart_without_stop_retires_previous_generation() {
-        let run = RunGeneration::default();
-        let first = run.start();
-        let second = run.start();
-        assert_ne!(first, second);
-        assert!(!run.is_current(first));
-        assert!(run.is_current(second));
-    }
-}
-
 // ============================================================================
 // Application State
 // ============================================================================
@@ -463,4 +403,64 @@ pub enum ResetMode {
     #[default]
     Software,
     Hardware,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RunGeneration;
+
+    #[test]
+    fn stale_generation_cannot_stop_new_run() {
+        let run = RunGeneration::default();
+        let first = run.start();
+        run.stop();
+        let second = run.start();
+        assert!(!run.is_current(first));
+        assert!(run.is_current(second));
+        assert!(!run.finish(first), "旧循环退出不应影响新一轮");
+        assert!(run.is_running());
+        assert!(run.finish(second));
+        assert!(!run.is_running());
+    }
+
+    #[test]
+    fn try_start_rejects_while_running() {
+        let run = RunGeneration::default();
+        let first = run.try_start().expect("空闲时应能启动");
+        assert!(run.try_start().is_none(), "运行中（含启动中）不能再启动");
+        run.stop();
+        let second = run.try_start().expect("停止后应能再次启动");
+        assert!(second > first);
+        assert!(run.is_current(second));
+    }
+
+    #[test]
+    fn suspend_guard_bumps_rescan_epoch_only_when_requested() {
+        let state = std::sync::Arc::new(super::RttState::default());
+        let epoch = state.rescan_epoch();
+        {
+            let _read = state.suspend(false);
+            assert!(state.is_suspended());
+        }
+        assert!(!state.is_suspended());
+        assert_eq!(state.rescan_epoch(), epoch);
+        {
+            let _a = state.suspend(true);
+            let _b = state.suspend(false);
+            drop(_a);
+            assert!(state.is_suspended(), "嵌套挂起时最后一个守卫释放前仍应挂起");
+        }
+        assert!(!state.is_suspended());
+        assert_eq!(state.rescan_epoch(), epoch + 1);
+    }
+
+    #[test]
+    fn restart_without_stop_retires_previous_generation() {
+        let run = RunGeneration::default();
+        let first = run.start();
+        let second = run.start();
+        assert_ne!(first, second);
+        assert!(!run.is_current(first));
+        assert!(run.is_current(second));
+    }
 }
